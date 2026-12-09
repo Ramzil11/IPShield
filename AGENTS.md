@@ -44,7 +44,8 @@
   - `components/sheets/` — шторки (`AddRuleSheet`, `RuleInspectorSheet`, `QuickAllowIpSheet`, `IpListSheet`).
 - `src/shared/` — общие константы, типы, расчёт статусов, пресеты, валидация и иконки (`constants.ts`, `types.ts`, `status.ts`, `presets.ts`, `validation.ts`, `brandIcons.ts`).
 - `src/tests/` — автотесты Vitest (`ipshield.test.ts`).
-- `scripts/` — вспомогательные скрипты (`launch.js`, `leak-probe.js`, `generate-icon.js`).
+- `scripts/` — вспомогательные скрипты (`launch.js`, `leak-probe.js`, `generate-icon.js`, `smoke-test.js`).
+- `vite.preload.config.mts` — бандлинг `src/main/preload.ts` в самодостаточный `dist/main/preload.js` (CJS, external `electron`), обязательный для Electron `sandbox: true`.
 - `vite.renderer.config.mts`, `tsconfig.renderer.json` — изолированная сборка React-рендерера в `dist/renderer/` (`base: './'`, `iife` без `type="module"`/`crossorigin` для Electron `file://`).
 - `assets/` — иконки приложения и скриншоты для README.
 - `install.sh` — однострочный установщик для macOS.
@@ -64,6 +65,9 @@ npm start
 
 # Запуск автотестов (Vitest)
 npm test
+
+# Runtime smoke-тест реального Electron (sandboxed preload + React UI)
+npm run test:smoke
 
 # Тесты в watch-режиме
 npm run test:watch
@@ -101,7 +105,7 @@ npm run pack:win   # Windows (NSIS installer + Portable .exe)
 
 ## Правила разработки и проверки
 
-- Main/Shared собираются через `tsc` (`tsconfig.json`, `strict: true`) в `dist/main/` и `dist/shared/`; Renderer собирается через `tsc -p tsconfig.renderer.json && vite build -c vite.renderer.config.mts` в `dist/renderer/`.
+- Main/Shared собираются через `tsc` (`tsconfig.json`, `strict: true`) в `dist/main/` и `dist/shared/`, после чего `preload.ts` бандлится через `vite build -c vite.preload.config.mts` в самодостаточный `dist/main/preload.js` (без относительных `require()` — требование `sandbox: true`); Renderer собирается через `tsc -p tsconfig.renderer.json && vite build -c vite.renderer.config.mts` в `dist/renderer/`.
 - Не коммить артефакты сборки (`dist/`, `release/`), локальные данные (`.data/`) и `.DS_Store`.
 - Ветка `main` — основная ветка разработки; релизные бинарники собираются и публикуются CI при пуше в ветку `prod` на основе версии из `package.json`.
-- Перед завершением задач с изменениями кода обязательно запускай `npm run build` и `npm test`, а перед ответом проверяй `git status` и `git diff`.
+- Перед завершением задач с изменениями кода обязательно запускай `npm run build`, `npm test` и `npm run test:smoke`, а перед ответом проверяй `git status` и `git diff`.

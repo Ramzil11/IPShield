@@ -40,6 +40,10 @@ export function App() {
 
   const loadInitialSnapshot = useCallback(() => {
     setLoadError(null);
+    if (!window.ipshield) {
+      setLoadError('Не удалось подключиться к ядру IPShield (preload bridge недоступен)');
+      return () => {};
+    }
     let receivedLiveUpdate = false;
     const unsubscribe = window.ipshield.onSnapshotUpdate(nextSnap => {
       receivedLiveUpdate = true;
@@ -129,7 +133,19 @@ export function App() {
       <div className="app-shell flex h-screen flex-col items-center justify-center gap-3 px-6 text-center">
         <AlertTriangle className="size-6 text-rose-400" />
         <p className="text-[13px] text-white/80">{loadError}</p>
-        <Button size="sm" onClick={() => void window.ipshield.getSnapshot().then(setSnapshot).catch(() => toast.error('Повтор не удался'))}>
+        <Button
+          size="sm"
+          onClick={() => {
+            if (!window.ipshield) {
+              toast.error('Preload-мост недоступен — перезапустите приложение');
+              return;
+            }
+            void window.ipshield
+              .getSnapshot()
+              .then(setSnapshot)
+              .catch(() => toast.error('Повтор не удался'));
+          }}
+        >
           Повторить
         </Button>
         <Toaster />

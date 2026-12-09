@@ -1454,5 +1454,34 @@ describe('IPShield Test Suite (Vitest)', () => {
     expect(applied).toBe(false);
     expect(cleanupCalled).toBe(false);
   });
+
+  it('18. Sandboxed Preload Bundle Integrity (no relative require() calls)', async () => {
+    const repoRoot = path.resolve(__dirname, '../..');
+    const preloadDistPath = path.join(repoRoot, 'dist/main/preload.js');
+
+    if (!fs.existsSync(preloadDistPath)) {
+      const { build } = await import('vite');
+      await build({
+        configFile: path.join(repoRoot, 'vite.preload.config.mts'),
+        logLevel: 'silent'
+      });
+    }
+
+    expect(fs.existsSync(preloadDistPath)).toBe(true);
+    const code = fs.readFileSync(preloadDistPath, 'utf-8');
+
+    // Electron sandboxed preloads only allow built-in/electron modules, never relative local requires
+    const requireCalls = [...code.matchAll(/\brequire\(\s*['"]([^'"]+)['"]\s*\)/g)].map(m => m[1]);
+    expect(requireCalls.length).toBeGreaterThan(0);
+    const allowedModules = new Set(['electron', 'events', 'timers', 'url']);
+    for (const mod of requireCalls) {
+      expect(allowedModules.has(mod)).toBe(true);
+    }
+
+    // All IPC channels must be inlined in the bundled preload script
+    for (const channel of Object.values(IPC_CHANNELS)) {
+      expect(code).toContain(channel);
+    }
+  });
 });
 

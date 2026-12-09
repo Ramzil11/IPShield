@@ -43,6 +43,9 @@ jobs:
       - name: Run automated tests (Vitest)
         run: npm test
 
+      - name: Run Electron runtime smoke test (sandboxed preload + React UI)
+        run: npm run test:smoke
+
   # 2. Сборка установочников под macOS (.dmg/.zip) и Windows (.exe) и публикация в GitHub Releases (только для ветки prod)
   release:
     name: Build & Publish Release (${{ matrix.os }})
