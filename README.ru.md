@@ -91,14 +91,14 @@ curl -fsSL https://raw.githubusercontent.com/Ramzil11/IPShield/main/install.sh |
       <sub><b>Главный экран</b><br />Текущий IP и статус каждого правила в реальном времени</sub>
     </td>
     <td align="center" width="33%">
-      <img src="assets/screenshots/rule-editor.png" alt="Редактор правил и шаблонов" />
+      <img src="assets/screenshots/rule-editor.png" alt="Инспектор правила" />
       <br />
-      <sub><b>Добавление и инспектор правила</b><br />Поиск приложений в одно поле, «Веб-страница / Домен» и выбор IP</sub>
+      <sub><b>Инспектор правила</b><br />Выбор разрешённых IP, запуск после проверки IP и защищаемые цели</sub>
     </td>
     <td align="center" width="33%">
-      <img src="assets/screenshots/ips-matrix.png" alt="Матрица статических IP-адресов" />
+      <img src="assets/screenshots/ips-matrix.png" alt="Список разрешённых IP-адресов" />
       <br />
-      <sub><b>Привязка IP-адресов</b><br />Распределение статических VPN IP по конкретным правилам</sub>
+      <sub><b>Список IP и привязка</b><br />Статические VPN IP с иконками привязанных правил и ручным добавлением</sub>
     </td>
   </tr>
 </table>

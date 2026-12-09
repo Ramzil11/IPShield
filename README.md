@@ -91,14 +91,14 @@ Download the installer **[IPShield-Setup-win-x64.exe](https://github.com/Ramzil1
       <sub><b>Main Overview</b><br />Live public IP and real-time status of every rule</sub>
     </td>
     <td align="center" width="33%">
-      <img src="assets/screenshots/rule-editor.png" alt="Rule and Preset Editor" />
+      <img src="assets/screenshots/rule-editor.png" alt="Rule Inspector" />
       <br />
-      <sub><b>Add App & Rule Inspector</b><br />One-field app search, Web Page / Domain flow, and IP checkboxes</sub>
+      <sub><b>Rule Inspector</b><br />Allowed IP checkboxes, launch after IP check, and protected targets</sub>
     </td>
     <td align="center" width="33%">
-      <img src="assets/screenshots/ips-matrix.png" alt="Static IP Binding Matrix" />
+      <img src="assets/screenshots/ips-matrix.png" alt="Allowed IP List" />
       <br />
-      <sub><b>Static IP Binding</b><br />Map dedicated VPN IPs to individual rules</sub>
+      <sub><b>IP List & Binding</b><br />Dedicated VPN IPs with linked app icons and quick manual entry</sub>
     </td>
   </tr>
 </table>
