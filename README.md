@@ -43,7 +43,7 @@ When working with geo-sensitive AI services and CLI agents (**Claude**, **Claude
 - **Per-Rule IP Binding**: assign different static IP addresses to different AI tools and workflows.
 - **Context-Preserving Process Freezing**: instead of forcefully terminating apps (`kill`), processes are paused (`SIGSTOP` on macOS / `NtSuspendProcess` on Windows) and resume right where they left off once the allowed IP is back.
 - **Browser & API Domain Blocking**: automatic OS-level filtering for service domains (`claude.ai`, `api.anthropic.com`, `chatgpt.com`, `api.openai.com`, etc.).
-- **Editable Presets & Custom Rules**: built-in templates for popular AI services, with a tag-input editor to add or remove any processes and domains.
+- **Streamlined Single-Window UX (React + shadcn/ui)**: one-field search to add installed apps or built-in presets, a dedicated **Web Page / Domain** flow, bottom sheets for managing the **IP List**, inline renaming, and fail-closed defaults so newly added apps are protected immediately until you select allowed IPs.
 - **Menu Bar / System Tray Indicator**: a shield icon reflects live protection status (🟢 Active / 🟡 Partially Open / 🔴 Blocked) and displays your current public IP on click.
 - **Cross-Platform Auto-Launch (macOS, Windows, Linux)**: starts protection automatically on boot or login, with a one-click toggle directly in the tray menu.
 - **Built-In Auto-Updater**: checks GitHub Releases for new versions and updates in one click right from the app.
@@ -93,7 +93,7 @@ Download the installer **[IPShield-Setup-win-x64.exe](https://github.com/Ramzil1
     <td align="center" width="33%">
       <img src="assets/screenshots/rule-editor.png" alt="Rule and Preset Editor" />
       <br />
-      <sub><b>Rule Editor</b><br />"Apps | Domains" switcher and process management</sub>
+      <sub><b>Add App & Rule Inspector</b><br />One-field app search, Web Page / Domain flow, and IP checkboxes</sub>
     </td>
     <td align="center" width="33%">
       <img src="assets/screenshots/ips-matrix.png" alt="Static IP Binding Matrix" />
@@ -111,10 +111,10 @@ The application is split into an isolated UI layer (**Renderer**) and a system c
 
 ```mermaid
 flowchart TD
-    subgraph UI["Renderer Process (Control Window & Tray)"]
-        A["Main Screen & IP Status"]
-        B["Rule Editor (Apps | Domains)"]
-        C["Allowed IP Matrix"]
+    subgraph UI["Renderer Process (React 19 + shadcn/ui Control Window & Tray)"]
+        A["Main Screen & Current IP Card"]
+        B["Add App / Web Page & Rule Inspector Sheets"]
+        C["Allowed IP List Sheet"]
     end
 
     subgraph Core["Main Process (IPShield Core)"]

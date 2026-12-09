@@ -1,8 +1,41 @@
-import { execFile } from 'child_process';
 import https from 'https';
 import os from 'os';
+import { IP_STATUS_TEXT, TIMING } from '../shared/constants';
+import { isValidIpAddress } from '../shared/validation';
+import { flushUserDnsCache } from './systemUtils';
 
 export type IpChangeCallback = (ip: string) => void;
+
+const IP_ENDPOINTS = {
+  CLOUDFLARE_TRACE: 'https://www.cloudflare.com/cdn-cgi/trace',
+  IPIFY: 'https://api.ipify.org',
+  ICANHAZIP: 'https://ipv4.icanhazip.com',
+  AWS: 'https://checkip.amazonaws.com',
+  YANDEX: 'https://internet.yandex.net/internet/api/v0/ip'
+} as const;
+
+const TUNNEL_INTERFACE_REGEX =
+  /^(utun|tun|tap|ppp|wg|wireguard|wintun|happ|sing-box|xray|v2ray|clash|nekoray|hiddify|amnezia|openvpn|outline|proton|nord|mullvad|tailscale|zerotier)/i;
+
+const VIRTUAL_INTERFACE_REGEX =
+  /^(utun|tun|tap|ppp|wg|wireguard|wintun|happ|sing-box|xray|v2ray|clash|nekoray|hiddify|amnezia|openvpn|outline|proton|nord|mullvad|tailscale|zerotier|vethernet|vmware|vbox|docker|wsl|hyper-v|loopback)/i;
+
+function isFakeIpAddress(addr: string): boolean {
+  const clean = addr.replace(/^::ffff:/i, '');
+  return clean.startsWith('198.18.') || clean.startsWith('198.19.');
+}
+
+function parsePlainIpv4Response(body: string): string | null {
+  const trimmed = body.trim().replace(/^["']+|["']+$/g, '');
+  return isValidIpAddress(trimmed) ? trimmed : null;
+}
+
+function parseCloudflareTraceResponse(body: string): string | null {
+  const match = body.match(/^ip=([^\r\n]+)$/m);
+  if (!match) return null;
+  const candidate = match[1].trim();
+  return isValidIpAddress(candidate) ? candidate : null;
+}
 
 function getElectronNet(): {
   net: typeof import('electron').net;
@@ -29,7 +62,7 @@ interface ProbeOutcome {
 }
 
 export class IpMonitor {
-  private currentIp: string = 'Определение...';
+  private currentIp: string = IP_STATUS_TEXT.DETECTING;
   private directIp: string | null = null;
   private isChecking: boolean = false;
   private generation: number = 0;
@@ -67,11 +100,14 @@ export class IpMonitor {
    */
   public handleInterfaceChange(): void {
     this.generation++;
-    this.currentIp = 'Смена сети...';
+    this.currentIp = IP_STATUS_TEXT.NETWORK_CHANGE;
     this.notify();
   }
 
-  public start(intervalMs: number = 2500, ifacePollMs: number = 200): void {
+  public start(
+    intervalMs: number = TIMING.DEFAULT_IP_POLL_MS,
+    ifacePollMs: number = TIMING.IFACE_POLL_MS
+  ): void {
     this.lastInterfaceSignature = this.computeInterfaceSignature();
     void this.checkNow(true, true);
 
@@ -136,36 +172,22 @@ export class IpMonitor {
 
     try {
       if (flushDns) {
-        await this.flushUserDnsCache();
+        await flushUserDnsCache();
       }
 
       if (gen !== this.generation) {
         return this.currentIp;
       }
 
-      const ipv4Parser = (body: string): string | null => {
-        const trimmed = body.trim().replace(/^["']+|["']+$/g, '');
-        const ipv4Regex =
-          /^((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
-        return ipv4Regex.test(trimmed) ? trimmed : null;
-      };
-
-      const cloudflareParser = (body: string): string | null => {
-        const match = body.match(
-          /^ip=((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/m
-        );
-        return match ? match[0].replace('ip=', '').trim() : null;
-      };
-
       // Query all providers in PARALLEL instead of round-robin rotation.
       // Includes Yandex Internetometer (internet.yandex.net) for RF censorship / TSPU resilience.
       const [cfElectronIp, cfNode, ipify, icanhazip, aws, yandex] = await Promise.all([
-        this.fetchViaElectronNet('https://www.cloudflare.com/cdn-cgi/trace', cloudflareParser),
-        this.fetchHttp('https://www.cloudflare.com/cdn-cgi/trace', cloudflareParser),
-        this.fetchHttp('https://api.ipify.org', ipv4Parser),
-        this.fetchHttp('https://ipv4.icanhazip.com', ipv4Parser),
-        this.fetchHttp('https://checkip.amazonaws.com', ipv4Parser),
-        this.fetchHttp('https://internet.yandex.net/internet/api/v0/ip', ipv4Parser)
+        this.fetchViaElectronNet(IP_ENDPOINTS.CLOUDFLARE_TRACE, parseCloudflareTraceResponse),
+        this.fetchHttp(IP_ENDPOINTS.CLOUDFLARE_TRACE, parseCloudflareTraceResponse),
+        this.fetchHttp(IP_ENDPOINTS.IPIFY, parsePlainIpv4Response),
+        this.fetchHttp(IP_ENDPOINTS.ICANHAZIP, parsePlainIpv4Response),
+        this.fetchHttp(IP_ENDPOINTS.AWS, parsePlainIpv4Response),
+        this.fetchHttp(IP_ENDPOINTS.YANDEX, parsePlainIpv4Response)
       ]);
 
       // R-2: Discard result if a newer check or interface change occurred while waiting
@@ -186,14 +208,14 @@ export class IpMonitor {
         return this.currentIp;
       }
 
-      const nextIp = ip || 'Нет сети';
+      const nextIp = ip || IP_STATUS_TEXT.NO_NETWORK;
       if (nextIp !== this.currentIp) {
         this.currentIp = nextIp;
         this.notify();
       }
     } catch {
-      if (gen === this.generation && this.currentIp !== 'Нет сети') {
-        this.currentIp = 'Нет сети';
+      if (gen === this.generation && this.currentIp !== IP_STATUS_TEXT.NO_NETWORK) {
+        this.currentIp = IP_STATUS_TEXT.NO_NETWORK;
         this.notify();
       }
     } finally {
@@ -248,7 +270,7 @@ export class IpMonitor {
     // Multiple distinct public IPs detected simultaneously!
     // This happens on Windows when Happ routes some endpoints (or System Proxy) through the VPN
     // while other endpoints (or RU/Yandex split-tunnel rules) bypass the tunnel.
-    void this.flushUserDnsCache();
+    void flushUserDnsCache();
 
     // 2. Signal A: Any socket connected to a FakeIP (198.18.0.0/15) is 100% routed via Happ TUN!
     const fakeIpOutcome = outcomes.find(o => o.isFakeIpRoute);
@@ -324,17 +346,10 @@ export class IpMonitor {
       return null;
     }
 
-    const ipv4Parser = (body: string): string | null => {
-      const trimmed = body.trim().replace(/^["']+|["']+$/g, '');
-      const ipv4Regex =
-        /^((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
-      return ipv4Regex.test(trimmed) ? trimmed : null;
-    };
-
     const [yandexDirect, ipifyDirect, awsDirect] = await Promise.all([
-      this.fetchHttp('https://internet.yandex.net/internet/api/v0/ip', ipv4Parser, physicalLanIp),
-      this.fetchHttp('https://api.ipify.org', ipv4Parser, physicalLanIp),
-      this.fetchHttp('https://checkip.amazonaws.com', ipv4Parser, physicalLanIp)
+      this.fetchHttp(IP_ENDPOINTS.YANDEX, parsePlainIpv4Response, physicalLanIp),
+      this.fetchHttp(IP_ENDPOINTS.IPIFY, parsePlainIpv4Response, physicalLanIp),
+      this.fetchHttp(IP_ENDPOINTS.AWS, parsePlainIpv4Response, physicalLanIp)
     ]);
 
     return yandexDirect.ip || ipifyDirect.ip || awsDirect.ip || null;
@@ -345,17 +360,14 @@ export class IpMonitor {
    */
   private hasActiveTunnelInterface(): boolean {
     const nets = os.networkInterfaces();
-    const tunNameRegex =
-      /^(utun|tun|tap|ppp|wg|wireguard|wintun|happ|sing-box|xray|v2ray|clash|nekoray|hiddify|amnezia|openvpn|outline|proton|nord|mullvad|tailscale|zerotier)/i;
 
     for (const name of Object.keys(nets)) {
       const list = nets[name] || [];
       for (const item of list) {
         if (item.internal || item.family !== 'IPv4') continue;
         if (
-          tunNameRegex.test(name) ||
-          item.address.startsWith('198.18.') ||
-          item.address.startsWith('198.19.') ||
+          TUNNEL_INTERFACE_REGEX.test(name) ||
+          isFakeIpAddress(item.address) ||
           item.mac === '00:00:00:00:00:00'
         ) {
           return true;
@@ -370,46 +382,20 @@ export class IpMonitor {
    */
   private getPhysicalLanIp(): string | null {
     const nets = os.networkInterfaces();
-    const virtualNameRegex =
-      /^(utun|tun|tap|ppp|wg|wireguard|wintun|happ|sing-box|xray|v2ray|clash|nekoray|hiddify|amnezia|openvpn|outline|proton|nord|mullvad|tailscale|zerotier|vethernet|vmware|vbox|docker|wsl|hyper-v|loopback)/i;
 
     for (const name of Object.keys(nets)) {
-      if (virtualNameRegex.test(name)) continue;
+      if (VIRTUAL_INTERFACE_REGEX.test(name)) continue;
       const list = nets[name] || [];
       for (const item of list) {
         if (item.internal || item.family !== 'IPv4') continue;
         if (!item.mac || item.mac === '00:00:00:00:00:00') continue;
-        if (
-          item.address.startsWith('198.18.') ||
-          item.address.startsWith('198.19.') ||
-          item.address.startsWith('169.254.')
-        ) {
+        if (isFakeIpAddress(item.address) || item.address.startsWith('169.254.')) {
           continue;
         }
         return item.address;
       }
     }
     return null;
-  }
-
-  /**
-   * Flushes OS user-space DNS cache without requiring sudo/admin privileges.
-   */
-  private flushUserDnsCache(): Promise<void> {
-    return new Promise(resolve => {
-      if (process.platform === 'darwin') {
-        execFile('/usr/bin/dscacheutil', ['-flushcache'], { timeout: 1000 }, () => resolve());
-      } else if (process.platform === 'win32') {
-        execFile(
-          'ipconfig',
-          ['/flushdns'],
-          { timeout: 1500, windowsHide: true },
-          () => resolve()
-        );
-      } else {
-        resolve();
-      }
-    });
   }
 
   private notify(): void {
@@ -550,11 +536,7 @@ export class IpMonitor {
         },
         res => {
           const remoteAddr = res.socket?.remoteAddress || '';
-          const isFakeIpRoute =
-            remoteAddr.startsWith('198.18.') ||
-            remoteAddr.startsWith('198.19.') ||
-            remoteAddr.startsWith('::ffff:198.18.') ||
-            remoteAddr.startsWith('::ffff:198.19.');
+          const isFakeIpRoute = isFakeIpAddress(remoteAddr);
 
           let body = '';
           const maxBytes = 8192; // Prevent excessive data allocation

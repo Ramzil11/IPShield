@@ -1,53 +1,44 @@
 import fs from 'fs';
 import path from 'path';
-import { app } from 'electron';
 import { AllowedIpEntry, PersistedState, ShieldRule, ShieldSettings } from '../shared/types';
-import { BRAND_ICONS } from '../shared/brandIcons';
+import { DEFAULT_IP_LABELS, LIMITS, TIMING } from '../shared/constants';
+import { getPresetByKey } from '../shared/presets';
 import {
   validateAndSanitizeRule,
   validateAndSanitizeIpEntry
 } from '../shared/validation';
+import { getUserDataDir } from './systemUtils';
 
 export function getDefaultRules(): ShieldRule[] {
+  const claude = getPresetByKey('claude');
+  const codex = getPresetByKey('codex');
+
   return [
     {
       id: 'default-claude',
-      name: 'Claude',
+      name: claude.shortName,
       type: 'preset',
-      presetKey: 'claude',
-      iconDataUrl: BRAND_ICONS.claude,
-      appPaths: process.platform === 'darwin' ? ['/Applications/Claude.app'] : [],
-      processes: ['Claude', 'Claude.exe', 'claude', '@anthropic-ai/claude-code'],
-      domains: [
-        'claude.ai',
-        'www.claude.ai',
-        'anthropic.com',
-        'www.anthropic.com',
-        'api.anthropic.com',
-        'console.anthropic.com',
-        'statsig.anthropic.com'
-      ]
+      presetKey: claude.presetKey,
+      iconDataUrl: claude.defaultIcon,
+      appPaths:
+        process.platform === 'darwin'
+          ? claude.macAppNames.map(appName => path.join('/Applications', appName))
+          : [],
+      processes: [...claude.processes],
+      domains: [...claude.domains]
     },
     {
       id: 'default-codex',
-      name: 'Codex & ChatGPT',
+      name: codex.shortName,
       type: 'preset',
-      presetKey: 'codex',
-      iconDataUrl: BRAND_ICONS.codex,
+      presetKey: codex.presetKey,
+      iconDataUrl: codex.defaultIcon,
       appPaths:
         process.platform === 'darwin'
-          ? ['/Applications/ChatGPT.app', '/Applications/Codex.app']
+          ? codex.macAppNames.map(appName => path.join('/Applications', appName))
           : [],
-      processes: ['codex', '@openai/codex', 'ChatGPT', 'ChatGPT.exe'],
-      domains: [
-        'chatgpt.com',
-        'www.chatgpt.com',
-        'openai.com',
-        'www.openai.com',
-        'api.openai.com',
-        'platform.openai.com',
-        'auth.openai.com'
-      ]
+      processes: [...codex.processes],
+      domains: [...codex.domains]
     }
   ];
 }
@@ -58,7 +49,7 @@ const DEFAULT_STATE: PersistedState = {
   settings: {
     processGuardEnabled: true,
     domainFirewallEnabled: true,
-    checkIntervalMs: 3000,
+    checkIntervalMs: TIMING.DEFAULT_IP_POLL_MS,
     autoLaunch: true
   }
 };
@@ -75,14 +66,7 @@ export class Store {
       }
       this.filePath = customFilePath;
     } else {
-      const userDataPath =
-        app && typeof app.getPath === 'function'
-          ? app.getPath('userData')
-          : path.join(__dirname, '../../.data');
-      if (!fs.existsSync(userDataPath)) {
-        fs.mkdirSync(userDataPath, { recursive: true });
-      }
-      this.filePath = path.join(userDataPath, 'ipshield-config.json');
+      this.filePath = path.join(getUserDataDir(), 'ipshield-config.json');
     }
     this.data = this.load(populateDefaults);
   }
@@ -179,9 +163,17 @@ export class Store {
   }
 
   public addRule(input: Omit<ShieldRule, 'id'> & { id?: string }): ShieldRule {
+    if (this.data.rules.length >= LIMITS.MAX_RULES) {
+      throw new Error('Достигнут лимит количества правил');
+    }
     const { valid, rule, error } = validateAndSanitizeRule(input);
     if (!valid || !rule) {
       throw new Error(error || 'Некорректные параметры правила');
+    }
+
+    // Guarantee unique ID to prevent colliding with an existing rule and inheriting its IPs
+    if (this.data.rules.some(r => r.id === rule.id)) {
+      rule.id = `rule-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     }
 
     this.data.rules.push(rule);
@@ -203,6 +195,26 @@ export class Store {
     return rule;
   }
 
+  public setRuleLaunchOnAllowedIp(ruleId: string, enabled: boolean): ShieldRule | null {
+    if (typeof ruleId !== 'string') return null;
+    const cleanId = ruleId.trim();
+    const existing = this.data.rules.find(r => r.id === cleanId);
+    if (!existing) return null;
+
+    if (enabled) {
+      existing.launchOnAllowedIp = true;
+    } else {
+      delete existing.launchOnAllowedIp;
+    }
+    this.save();
+    return {
+      ...existing,
+      appPaths: [...existing.appPaths],
+      processes: [...existing.processes],
+      domains: [...existing.domains]
+    };
+  }
+
   public removeRule(ruleId: string): void {
     if (typeof ruleId !== 'string') return;
     this.data.rules = this.data.rules.filter(r => r.id !== ruleId);
@@ -219,21 +231,62 @@ export class Store {
       throw new Error(error || 'Некорректный IP-адрес');
     }
 
+    const hasExplicitRules = Array.isArray(payload.ruleIds);
+    const validRuleIdSet = new Set(this.data.rules.map(r => r.id));
+    const sanitizedRuleIds = Array.from(
+      new Set(entry.ruleIds.filter(id => validRuleIdSet.has(id)))
+    );
+
     const existing = this.data.ips.find(item => item.ip === entry.ip);
     if (existing) {
-      if (entry.label) {
+      if (typeof payload.label === 'string' && entry.label) {
         existing.label = entry.label;
       }
-      if (Array.isArray(entry.ruleIds) && entry.ruleIds.length > 0) {
-        existing.ruleIds = Array.from(new Set([...existing.ruleIds, ...entry.ruleIds]));
+      if (hasExplicitRules) {
+        existing.ruleIds = sanitizedRuleIds;
       }
     } else {
+      if (this.data.ips.length >= LIMITS.MAX_IPS) {
+        throw new Error('Достигнут лимит количества IP-адресов');
+      }
       this.data.ips.unshift({
         ip: entry.ip,
-        label: entry.label || 'VPN',
-        ruleIds: entry.ruleIds.length > 0 ? entry.ruleIds : this.data.rules.map(r => r.id)
+        label: entry.label || DEFAULT_IP_LABELS.MY_IP,
+        // Fail-closed: new IP starts with explicitly selected rules (0 by default)
+        ruleIds: hasExplicitRules ? sanitizedRuleIds : []
       });
     }
+    this.save();
+    return this.getState().ips;
+  }
+
+  public setRuleIps(ruleId: string, ips: string[]): AllowedIpEntry[] {
+    if (typeof ruleId !== 'string' || !Array.isArray(ips)) return this.getState().ips;
+    const cleanRuleId = ruleId.trim();
+    if (!this.data.rules.some(r => r.id === cleanRuleId)) {
+      return this.getState().ips;
+    }
+
+    const targetIps = new Set(
+      ips
+        .slice(0, LIMITS.MAX_IPS)
+        .filter((ip): ip is string => typeof ip === 'string')
+        .map(ip => ip.trim())
+        .filter(Boolean)
+    );
+
+    this.data.ips = this.data.ips.map(entry => {
+      const shouldAllow = targetIps.has(entry.ip);
+      const currentlyAllowed = entry.ruleIds.includes(cleanRuleId);
+      if (shouldAllow && !currentlyAllowed) {
+        return { ...entry, ruleIds: [...entry.ruleIds, cleanRuleId] };
+      }
+      if (!shouldAllow && currentlyAllowed) {
+        return { ...entry, ruleIds: entry.ruleIds.filter(id => id !== cleanRuleId) };
+      }
+      return entry;
+    });
+
     this.save();
     return this.getState().ips;
   }
@@ -243,10 +296,15 @@ export class Store {
     const entry = this.data.ips.find(item => item.ip === ip.trim());
     if (!entry) return this.getState().ips;
 
-    if (entry.ruleIds.includes(ruleId)) {
-      entry.ruleIds = entry.ruleIds.filter(id => id !== ruleId);
+    const cleanRuleId = ruleId.trim();
+    if (!cleanRuleId) return this.getState().ips;
+
+    if (entry.ruleIds.includes(cleanRuleId)) {
+      entry.ruleIds = entry.ruleIds.filter(id => id !== cleanRuleId);
+    } else if (this.data.rules.some(r => r.id === cleanRuleId)) {
+      entry.ruleIds.push(cleanRuleId);
     } else {
-      entry.ruleIds.push(ruleId);
+      return this.getState().ips;
     }
     this.save();
     return this.getState().ips;

@@ -72,6 +72,15 @@ export const BRAND_ICONS = {
       <ellipse cx="32" cy="32" rx="8" ry="17" stroke="#38BDF8" stroke-width="2.5"/>
       <line x1="15" y1="32" x2="49" y2="32" stroke="#38BDF8" stroke-width="2.5"/>
     </svg>
+  `),
+
+  // Neutral custom app / process icon
+  app: svgToDataUrl(`
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+      <rect width="64" height="64" rx="16" fill="#1E1B4B"/>
+      <path d="M22 24 L30 32 L22 40" stroke="#A78BFA" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+      <line x1="33" y1="40" x2="44" y2="40" stroke="#A78BFA" stroke-width="3.6" stroke-linecap="round"/>
+    </svg>
   `)
 };
 

@@ -73,6 +73,22 @@ export function compareSemver(a: string, b: string): number {
   return 0;
 }
 
+function pickMacAssetByExtension(
+  assets: GithubReleaseAsset[],
+  ext: string,
+  lowerArch: string
+): GithubReleaseAsset | null {
+  const matches = assets.filter(a => a.name.toLowerCase().endsWith(ext));
+  if (matches.length === 0) return null;
+
+  let archMatch = matches.find(a => a.name.toLowerCase().includes(lowerArch));
+  if (!archMatch && (lowerArch === 'x64' || lowerArch === 'x86_64')) {
+    // electron-builder defaults x64 macOS archives to "${productName}-${version}-mac.zip" without "x64"
+    archMatch = matches.find(a => !a.name.toLowerCase().includes('arm64'));
+  }
+  return archMatch || matches[0];
+}
+
 /**
  * Selects the best release asset from GitHub Release assets for the current OS and CPU architecture.
  */
@@ -86,23 +102,10 @@ export function selectBestAsset(
   const lowerArch = arch.toLowerCase();
 
   if (platform === 'darwin') {
-    const zips = assets.filter(a => a.name.toLowerCase().endsWith('.zip'));
-    let archZip = zips.find(a => a.name.toLowerCase().includes(lowerArch));
-    if (!archZip && (lowerArch === 'x64' || lowerArch === 'x86_64')) {
-      // electron-builder defaults x64 macOS zip to "${productName}-${version}-mac.zip" without "x64" in filename
-      archZip = zips.find(a => !a.name.toLowerCase().includes('arm64'));
-    }
-    if (archZip) return archZip;
-    if (zips.length > 0) return zips[0];
-
-    const dmgs = assets.filter(a => a.name.toLowerCase().endsWith('.dmg'));
-    let archDmg = dmgs.find(a => a.name.toLowerCase().includes(lowerArch));
-    if (!archDmg && (lowerArch === 'x64' || lowerArch === 'x86_64')) {
-      archDmg = dmgs.find(a => !a.name.toLowerCase().includes('arm64'));
-    }
-    if (archDmg) return archDmg;
-    if (dmgs.length > 0) return dmgs[0];
-    return null;
+    return (
+      pickMacAssetByExtension(assets, '.zip', lowerArch) ||
+      pickMacAssetByExtension(assets, '.dmg', lowerArch)
+    );
   }
 
   if (platform === 'win32') {
@@ -376,10 +379,11 @@ export class AppUpdater {
 
   /**
    * Installs the prepared update and restarts the application.
+   * Returns `true` only if the installer/relaunch helper was actually started.
    */
-  public async applyUpdateAndRestart(beforeQuitCleanup: () => Promise<void>): Promise<void> {
+  public async applyUpdateAndRestart(beforeQuitCleanup: () => Promise<void>): Promise<boolean> {
     if (this.phase !== 'ready' || !this.readyInstallTarget) {
-      return;
+      return false;
     }
 
     const targetPath = this.readyInstallTarget;
@@ -389,21 +393,22 @@ export class AppUpdater {
       if (targetPath.endsWith('.app')) {
         const currentBundlePath = this.resolveCurrentMacAppBundlePath();
         const destAppPath = currentBundlePath || '/Applications/IPShield.app';
-        const pid = process.pid;
 
         // Detached helper script that waits for the current process to exit,
         // replaces the .app bundle, strips quarantine, and relaunches IPShield.
+        // Arguments are passed positionally ($1=pid, $2=destAppPath, $3=targetPath) to avoid shell injection.
         const script = [
+          'PID="$1"; DEST="$2"; SRC="$3"',
           'for i in $(seq 1 30); do',
-          `  if ! kill -0 ${pid} 2>/dev/null; then break; fi`,
+          '  if ! kill -0 "$PID" 2>/dev/null; then break; fi',
           '  sleep 0.2',
           'done',
-          `rm -rf "${destAppPath}" && mv -f "${targetPath}" "${destAppPath}"`,
-          `/usr/bin/xattr -cr "${destAppPath}" >/dev/null 2>&1 || true`,
-          `open -n "${destAppPath}"`
+          'rm -rf "$DEST" && mv -f "$SRC" "$DEST"',
+          '/usr/bin/xattr -cr "$DEST" >/dev/null 2>&1 || true',
+          'open -n "$DEST"'
         ].join('\n');
 
-        const child = spawn('/bin/sh', ['-c', script], {
+        const child = spawn('/bin/sh', ['-c', script, '_', String(process.pid), destAppPath, targetPath], {
           detached: true,
           stdio: 'ignore'
         });
@@ -416,7 +421,7 @@ export class AppUpdater {
         });
         child.unref();
       }
-      return;
+      return true;
     }
 
     if (this.platform === 'win32') {
@@ -425,7 +430,10 @@ export class AppUpdater {
         stdio: 'ignore'
       });
       child.unref();
+      return true;
     }
+
+    return false;
   }
 
   private resolveCurrentMacAppBundlePath(): string | null {
@@ -460,7 +468,22 @@ export class AppUpdater {
   }
 
   private fetchLatestGithubRelease(): Promise<GithubReleasePayload> {
-    const url = `https://api.github.com/repos/${this.repo}/releases/latest`;
+    return this.fetchJsonWithRedirects(
+      `https://api.github.com/repos/${this.repo}/releases/latest`
+    );
+  }
+
+  private fetchJsonWithRedirects(
+    url: string,
+    redirectCount: number = 0
+  ): Promise<GithubReleasePayload> {
+    if (redirectCount > 5) {
+      return Promise.reject(new Error('Too many redirects from GitHub API'));
+    }
+    if (!url.startsWith('https://')) {
+      return Promise.reject(new Error('Refusing non-HTTPS GitHub API URL'));
+    }
+
     return new Promise((resolve, reject) => {
       const req = https.get(
         url,
@@ -472,9 +495,16 @@ export class AppUpdater {
           timeout: 10000
         },
         res => {
-          if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          if (
+            res.statusCode &&
+            res.statusCode >= 300 &&
+            res.statusCode < 400 &&
+            res.headers.location
+          ) {
             res.resume();
-            this.fetchJsonFromUrl(res.headers.location).then(resolve).catch(reject);
+            this.fetchJsonWithRedirects(res.headers.location, redirectCount + 1)
+              .then(resolve)
+              .catch(reject);
             return;
           }
 
@@ -496,47 +526,13 @@ export class AppUpdater {
               reject(e);
             }
           });
+          res.on('error', reject);
         }
       );
 
       req.on('timeout', () => {
         req.destroy(new Error('GitHub API request timeout'));
       });
-      req.on('error', reject);
-    });
-  }
-
-  private fetchJsonFromUrl(url: string): Promise<GithubReleasePayload> {
-    return new Promise((resolve, reject) => {
-      const req = https.get(
-        url,
-        {
-          headers: {
-            'User-Agent': `IPShield/${this.currentVersion}`,
-            Accept: 'application/vnd.github+json'
-          },
-          timeout: 10000
-        },
-        res => {
-          if (res.statusCode !== 200) {
-            res.resume();
-            reject(new Error(`GitHub API HTTP ${res.statusCode}`));
-            return;
-          }
-          let body = '';
-          res.setEncoding('utf8');
-          res.on('data', chunk => {
-            body += chunk;
-          });
-          res.on('end', () => {
-            try {
-              resolve(JSON.parse(body) as GithubReleasePayload);
-            } catch (e) {
-              reject(e);
-            }
-          });
-        }
-      );
       req.on('error', reject);
     });
   }
@@ -549,6 +545,9 @@ export class AppUpdater {
   ): Promise<void> {
     if (redirectCount > 6) {
       return Promise.reject(new Error('Too many redirects while downloading update'));
+    }
+    if (!url.startsWith('https://')) {
+      return Promise.reject(new Error('Refusing non-HTTPS update download URL'));
     }
 
     return new Promise((resolve, reject) => {
@@ -602,6 +601,12 @@ export class AppUpdater {
 
           fileStream.on('finish', () => {
             fileStream.close(() => resolve());
+          });
+
+          res.on('error', err => {
+            fileStream.destroy();
+            fs.rmSync(destPath, { force: true });
+            reject(err);
           });
 
           fileStream.on('error', err => {

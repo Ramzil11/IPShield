@@ -1,19 +1,24 @@
 import path from 'path';
 import fs from 'fs';
 import { pathToFileURL } from 'url';
-import { app, BrowserWindow, ipcMain, Menu, nativeImage, shell, Tray } from 'electron';
+import { app, BrowserWindow, ipcMain, Menu, nativeImage, session, shell, Tray } from 'electron';
 import { Store } from './store';
 import { IpMonitor } from './ipMonitor';
 import { ProcessGuard } from './processGuard';
 import { DomainFirewall } from './domainFirewall';
 import { AppUpdater } from './updater';
 import { AutoLaunchManager } from './autoLaunch';
+import { StartupGuard } from './startupGuard';
 import { scanAvailableApps } from './appScanner';
 import { RuleRuntimeStatus, RuntimeSnapshot, ShieldRule } from '../shared/types';
+import { IPC_CHANNELS, SHIELD_TRAY_COLORS, TIMING } from '../shared/constants';
+import { computeShieldSummary, isRuleAllowed } from '../shared/status';
 import {
   validateAndSanitizeRule,
   validateAndSanitizeIpEntry
 } from '../shared/validation';
+
+const ICON_PNG_PATH = path.join(__dirname, '../../assets/icon.png');
 
 if (app && typeof app.setName === 'function') {
   app.setName('IPShield');
@@ -36,6 +41,7 @@ let isQuitting = false;
 
 const store = new Store();
 const autoLaunchManager = new AutoLaunchManager(store);
+const startupGuard = new StartupGuard();
 const ipMonitor = new IpMonitor(() => store.getState().ips.map(e => e.ip));
 const processGuard = new ProcessGuard();
 const domainFirewall = new DomainFirewall();
@@ -45,8 +51,11 @@ const appUpdater = new AppUpdater({
 
 let cachedFrozenByRule: Record<string, number[]> = {};
 let enforceTimer: NodeJS.Timeout | null = null;
+let enforceInFlight: Promise<RuntimeSnapshot> | null = null;
+let pendingEnforce: { forceBroadcast: boolean } | null = null;
 let lastBroadcastSignature = '';
 let lastTraySignature = '';
+let pendingLoginItemsRecheck = false;
 
 /**
  * Generates a crisp Retina 36x36 (@2x -> 18x18pt) Shield icon for the Menu Bar / System Tray,
@@ -130,7 +139,7 @@ function createShieldTrayIcon(colorHex: string): Electron.NativeImage {
 
 function computeAllowedMap(currentIp: string): Record<string, boolean> {
   const { rules, ips } = store.getState();
-  const map: Record<string, boolean> = {};
+  const map: Record<string, boolean> = Object.create(null);
   const matchedIpEntry = ips.find(item => item.ip === currentIp);
 
   for (const rule of rules) {
@@ -147,13 +156,16 @@ function buildSnapshot(): RuntimeSnapshot {
   const { rules, ips } = store.getState();
   const currentIp = ipMonitor.getCurrentIp();
   const allowedMap = computeAllowedMap(currentIp);
-  const ruleStatuses: Record<string, RuleRuntimeStatus> = {};
+  const systemAutoLaunchMap = startupGuard.getSystemAutoLaunchMap(rules);
+  const ruleStatuses: Record<string, RuleRuntimeStatus> = Object.create(null);
 
   for (const r of rules) {
     ruleStatuses[r.id] = {
       ruleId: r.id,
-      allowed: Boolean(allowedMap[r.id]),
-      frozenPids: cachedFrozenByRule[r.id] || []
+      allowed: isRuleAllowed(allowedMap, r.id),
+      frozenPids: cachedFrozenByRule[r.id] || [],
+      systemAutoLaunch: Boolean(systemAutoLaunchMap[r.id]),
+      canAutoLaunch: startupGuard.canLaunchRule(r)
     };
   }
 
@@ -175,22 +187,9 @@ function buildSnapshot(): RuntimeSnapshot {
 function updateTrayAppearance(snapshot: RuntimeSnapshot): void {
   if (!tray) return;
 
-  const totalRules = snapshot.rules.length;
-  const openCount = snapshot.rules.filter(r => snapshot.ruleStatuses[r.id]?.allowed).length;
-
-  let color = '#EF4444'; // Red (Blocked)
-  let statusText = 'Заблокировано';
-
-  if (totalRules === 0) {
-    color = '#F59E0B'; // Amber when no rules configured yet
-    statusText = 'Нет активных правил';
-  } else if (openCount === totalRules) {
-    color = '#10B981'; // Emerald Green (Active / Allowed)
-    statusText = 'Активен';
-  } else if (openCount > 0) {
-    color = '#F59E0B'; // Amber (Partial)
-    statusText = `Открыто ${openCount} из ${totalRules}`;
-  }
+  const summary = computeShieldSummary(snapshot.rules, snapshot.ruleStatuses);
+  const color = summary.trayColor;
+  const statusText = summary.statusText;
 
   const autoLaunchEnabled = autoLaunchManager.isEnabled();
   const traySignature = `${color}|${statusText}|${snapshot.currentIp}|${snapshot.firewallElevated}|${autoLaunchEnabled}`;
@@ -271,9 +270,22 @@ function updateTrayAppearance(snapshot: RuntimeSnapshot): void {
 }
 
 function getSnapshotSignature(snapshot: RuntimeSnapshot): string {
+  // Avoid serializing multi-KB base64 iconDataUrl blobs every 1.5s
+  const compactRules = snapshot.rules.map(r => ({
+    id: r.id,
+    name: r.name,
+    type: r.type,
+    presetKey: r.presetKey,
+    iconLen: r.iconDataUrl?.length ?? 0,
+    appPaths: r.appPaths,
+    processes: r.processes,
+    domains: r.domains,
+    launchOnAllowedIp: Boolean(r.launchOnAllowedIp)
+  }));
   return JSON.stringify({
     currentIp: snapshot.currentIp,
-    rules: snapshot.rules,
+    ipChecking: snapshot.ipChecking,
+    rules: compactRules,
     ips: snapshot.ips,
     ruleStatuses: snapshot.ruleStatuses,
     firewallElevated: snapshot.firewallElevated,
@@ -297,7 +309,7 @@ function broadcastSnapshot(force: boolean = false): RuntimeSnapshot {
   if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
     try {
       if (!mainWindow.webContents.isLoadingMainFrame()) {
-        mainWindow.webContents.send('ipshield:snapshot', snapshot);
+        mainWindow.webContents.send(IPC_CHANNELS.SNAPSHOT_UPDATE, snapshot);
       }
     } catch {
       // Ignore if renderer frame is not ready yet
@@ -306,8 +318,8 @@ function broadcastSnapshot(force: boolean = false): RuntimeSnapshot {
   return snapshot;
 }
 
-async function runEnforcementCycle(forceBroadcast: boolean = false): Promise<RuntimeSnapshot> {
-  const { rules } = store.getState();
+async function executeEnforcementPass(forceBroadcast: boolean): Promise<RuntimeSnapshot> {
+  const { rules, settings } = store.getState();
   const currentIp = ipMonitor.getCurrentIp();
   const allowedMap = computeAllowedMap(currentIp);
 
@@ -323,15 +335,68 @@ async function runEnforcementCycle(forceBroadcast: boolean = false): Promise<Run
   }
   processGuard.setIgnoredPids(selfPids);
 
-  cachedFrozenByRule = await processGuard.enforce(rules, allowedMap);
-  await domainFirewall.syncDomains(rules, allowedMap);
+  if (settings.processGuardEnabled !== false) {
+    cachedFrozenByRule = await processGuard.enforce(rules, allowedMap);
+  } else {
+    await processGuard.unfreezeAll();
+    cachedFrozenByRule = {};
+  }
+
+  if (settings.domainFirewallEnabled !== false) {
+    await domainFirewall.syncDomains(rules, allowedMap);
+  } else {
+    await domainFirewall.clearAllBlocks();
+  }
+
+  // Launch managed apps only after processes are unfrozen and domains are allowed
+  void startupGuard.launchManagedAppsIfNeeded(rules, allowedMap).catch(() => {});
+
+  // Keep OS autostart detection fresh on its own TTL without blocking enforcement
+  void startupGuard.refreshSystemEntries(false).then(() => broadcastSnapshot());
 
   return broadcastSnapshot(forceBroadcast);
+}
+
+/**
+ * Serializes and coalesces concurrent enforcement cycles triggered by the periodic timer,
+ * IP changes, and IPC mutations so cachedFrozenByRule and hosts writes never race.
+ */
+async function runEnforcementCycle(forceBroadcast: boolean = false): Promise<RuntimeSnapshot> {
+  if (enforceInFlight) {
+    pendingEnforce = {
+      forceBroadcast: Boolean(pendingEnforce?.forceBroadcast || forceBroadcast)
+    };
+    return enforceInFlight;
+  }
+
+  const runner = (async (): Promise<RuntimeSnapshot> => {
+    let nextForce = forceBroadcast;
+    let latestSnapshot = await executeEnforcementPass(nextForce);
+
+    while (pendingEnforce) {
+      nextForce = pendingEnforce.forceBroadcast;
+      pendingEnforce = null;
+      latestSnapshot = await executeEnforcementPass(nextForce);
+    }
+    return latestSnapshot;
+  })();
+
+  enforceInFlight = runner;
+  try {
+    return await runner;
+  } finally {
+    if (enforceInFlight === runner) {
+      enforceInFlight = null;
+    }
+  }
 }
 
 const expectedRendererHref = pathToFileURL(path.join(__dirname, '../renderer/index.html')).href;
 
 function isAuthorizedSender(event: Electron.IpcMainInvokeEvent): boolean {
+  if (!mainWindow || event.senderFrame !== mainWindow.webContents.mainFrame) {
+    return false;
+  }
   const url = (event.senderFrame?.url || '').split(/[?#]/)[0];
   // Strictly compare against the exact file URL of our renderer index.html (S-3)
   return url === expectedRendererHref;
@@ -340,7 +405,6 @@ function isAuthorizedSender(event: Electron.IpcMainInvokeEvent): boolean {
 function createMainWindow(): void {
   const isMac = process.platform === 'darwin';
   const isWin = process.platform === 'win32';
-  const iconPngPath = path.join(__dirname, '../../assets/icon.png');
 
   mainWindow = new BrowserWindow({
     width: 440,
@@ -349,9 +413,9 @@ function createMainWindow(): void {
     minHeight: 480,
     show: false,
     title: 'IPShield',
-    icon: fs.existsSync(iconPngPath) ? iconPngPath : undefined,
+    icon: fs.existsSync(ICON_PNG_PATH) ? ICON_PNG_PATH : undefined,
     titleBarStyle: isMac ? 'hiddenInset' : 'default',
-    trafficLightPosition: isMac ? { x: 16, y: 18 } : undefined,
+    trafficLightPosition: isMac ? { x: 14, y: 14 } : undefined,
     transparent: isMac,
     resizable: true,
     minimizable: true,
@@ -410,6 +474,16 @@ function createMainWindow(): void {
     }
     broadcastSnapshot();
   });
+
+  // Re-check OS login items when returning from macOS/Windows System Settings or if a conflict is active
+  mainWindow.on('focus', () => {
+    const hasActiveConflict = Object.values(
+      startupGuard.getSystemAutoLaunchMap(store.getState().rules)
+    ).some(Boolean);
+    const shouldForce = pendingLoginItemsRecheck || hasActiveConflict;
+    pendingLoginItemsRecheck = false;
+    void startupGuard.refreshSystemEntries(shouldForce).then(() => broadcastSnapshot());
+  });
 }
 
 function showMainWindow(): void {
@@ -422,55 +496,67 @@ function showMainWindow(): void {
 }
 
 function setupIpcHandlers(): void {
-  ipcMain.handle('ipshield:getSnapshot', async event => {
+  ipcMain.handle(IPC_CHANNELS.GET_SNAPSHOT, async event => {
     if (!isAuthorizedSender(event)) throw new Error('Unauthorized sender');
     return buildSnapshot();
   });
 
-  ipcMain.handle('ipshield:scanApps', async event => {
+  ipcMain.handle(IPC_CHANNELS.SCAN_APPS, async event => {
     if (!isAuthorizedSender(event)) throw new Error('Unauthorized sender');
     return scanAvailableApps();
   });
 
-  ipcMain.handle('ipshield:addRule', async (event, ruleInput: Omit<ShieldRule, 'id'>) => {
+  ipcMain.handle(IPC_CHANNELS.ADD_RULE, async (event, ruleInput: Omit<ShieldRule, 'id'>) => {
     if (!isAuthorizedSender(event)) throw new Error('Unauthorized sender');
-    const { valid, rule } = validateAndSanitizeRule(ruleInput);
-    if (valid && rule) {
-      store.addRule(rule);
+    const safeInput =
+      ruleInput && typeof ruleInput === 'object' ? { ...ruleInput, id: undefined } : ruleInput;
+    const { valid, rule, error } = validateAndSanitizeRule(safeInput);
+    if (!valid || !rule) {
+      throw new Error(error || 'Некорректные параметры правила');
     }
+    store.addRule(rule);
     return runEnforcementCycle();
   });
 
-  ipcMain.handle('ipshield:updateRule', async (event, rule: ShieldRule) => {
+  ipcMain.handle(IPC_CHANNELS.UPDATE_RULE, async (event, rule: ShieldRule) => {
     if (!isAuthorizedSender(event)) throw new Error('Unauthorized sender');
-    const { valid, rule: cleanRule } = validateAndSanitizeRule(rule);
-    if (valid && cleanRule) {
-      store.updateRule(cleanRule);
+    const { valid, rule: cleanRule, error } = validateAndSanitizeRule(rule);
+    if (!valid || !cleanRule) {
+      throw new Error(error || 'Некорректные параметры обновления правила');
     }
+    store.updateRule(cleanRule);
     return runEnforcementCycle();
   });
 
-  ipcMain.handle('ipshield:removeRule', async (event, ruleId: string) => {
+  ipcMain.handle(IPC_CHANNELS.REMOVE_RULE, async (event, ruleId: string) => {
     if (!isAuthorizedSender(event)) throw new Error('Unauthorized sender');
     if (typeof ruleId === 'string' && ruleId.trim()) {
-      store.removeRule(ruleId.trim());
+      const cleanId = ruleId.trim();
+      store.removeRule(cleanId);
+      startupGuard.forgetRule(cleanId);
     }
     return runEnforcementCycle();
   });
 
   ipcMain.handle(
-    'ipshield:addOrUpdateIp',
+    IPC_CHANNELS.ADD_OR_UPDATE_IP,
     async (event, payload: { ip: string; label?: string; ruleIds?: string[] }) => {
       if (!isAuthorizedSender(event)) throw new Error('Unauthorized sender');
-      const { valid, entry } = validateAndSanitizeIpEntry(payload);
-      if (valid && entry) {
-        store.addOrUpdateIp(entry);
+      const { valid, entry, error } = validateAndSanitizeIpEntry(payload);
+      if (!valid || !entry) {
+        throw new Error(error || 'Некорректный IP-адрес');
       }
+      // Preserve explicit presence of optional fields so label-only rename never clears ruleIds
+      store.addOrUpdateIp({
+        ip: entry.ip,
+        label: typeof payload?.label === 'string' ? entry.label : undefined,
+        ruleIds: Array.isArray(payload?.ruleIds) ? entry.ruleIds : undefined
+      });
       return runEnforcementCycle();
     }
   );
 
-  ipcMain.handle('ipshield:toggleRuleOnIp', async (event, ip: string, ruleId: string) => {
+  ipcMain.handle(IPC_CHANNELS.TOGGLE_RULE_ON_IP, async (event, ip: string, ruleId: string) => {
     if (!isAuthorizedSender(event)) throw new Error('Unauthorized sender');
     if (typeof ip === 'string' && typeof ruleId === 'string') {
       store.toggleRuleOnIp(ip, ruleId);
@@ -478,7 +564,15 @@ function setupIpcHandlers(): void {
     return runEnforcementCycle();
   });
 
-  ipcMain.handle('ipshield:removeIp', async (event, ip: string) => {
+  ipcMain.handle(IPC_CHANNELS.SET_RULE_IPS, async (event, ruleId: string, ips: string[]) => {
+    if (!isAuthorizedSender(event)) throw new Error('Unauthorized sender');
+    if (typeof ruleId === 'string' && Array.isArray(ips)) {
+      store.setRuleIps(ruleId, ips);
+    }
+    return runEnforcementCycle();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.REMOVE_IP, async (event, ip: string) => {
     if (!isAuthorizedSender(event)) throw new Error('Unauthorized sender');
     if (typeof ip === 'string') {
       store.removeIp(ip);
@@ -486,51 +580,53 @@ function setupIpcHandlers(): void {
     return runEnforcementCycle();
   });
 
-  ipcMain.handle('ipshield:refreshIp', async event => {
+  ipcMain.handle(IPC_CHANNELS.REFRESH_IP, async event => {
     if (!isAuthorizedSender(event)) throw new Error('Unauthorized sender');
     await ipMonitor.checkNow(true, true);
     return runEnforcementCycle();
   });
 
-  ipcMain.handle('ipshield:enableFirewallAccess', async event => {
+  ipcMain.handle(IPC_CHANNELS.ENABLE_FIREWALL_ACCESS, async event => {
     if (!isAuthorizedSender(event)) throw new Error('Unauthorized sender');
     await domainFirewall.requestOneTimeElevation();
     return runEnforcementCycle();
   });
 
-  ipcMain.handle('ipshield:revokeFirewallAccess', async event => {
+  ipcMain.handle(IPC_CHANNELS.REVOKE_FIREWALL_ACCESS, async event => {
     if (!isAuthorizedSender(event)) throw new Error('Unauthorized sender');
     await domainFirewall.revokeElevation();
     return runEnforcementCycle();
   });
 
-  ipcMain.handle('ipshield:checkForUpdates', async event => {
+  ipcMain.handle(IPC_CHANNELS.CHECK_FOR_UPDATES, async event => {
     if (!isAuthorizedSender(event)) throw new Error('Unauthorized sender');
     await appUpdater.checkForUpdates(true);
     return broadcastSnapshot(true);
   });
 
-  ipcMain.handle('ipshield:startUpdate', async event => {
+  ipcMain.handle(IPC_CHANNELS.START_UPDATE, async event => {
     if (!isAuthorizedSender(event)) throw new Error('Unauthorized sender');
     void appUpdater.startDownload();
     return broadcastSnapshot(true);
   });
 
-  ipcMain.handle('ipshield:applyUpdate', async event => {
+  ipcMain.handle(IPC_CHANNELS.APPLY_UPDATE, async event => {
     if (!isAuthorizedSender(event)) throw new Error('Unauthorized sender');
-    await appUpdater.applyUpdateAndRestart(async () => {
+    const applied = await appUpdater.applyUpdateAndRestart(async () => {
       await cleanupBeforeExit();
     });
-    app.quit();
+    if (applied) {
+      app.quit();
+    }
   });
 
-  ipcMain.handle('ipshield:dismissUpdate', async event => {
+  ipcMain.handle(IPC_CHANNELS.DISMISS_UPDATE, async event => {
     if (!isAuthorizedSender(event)) throw new Error('Unauthorized sender');
     appUpdater.dismissUpdate();
     return broadcastSnapshot(true);
   });
 
-  ipcMain.handle('ipshield:openReleaseUrl', async event => {
+  ipcMain.handle(IPC_CHANNELS.OPEN_RELEASE_URL, async event => {
     if (!isAuthorizedSender(event)) throw new Error('Unauthorized sender');
     const url = appUpdater.getStatus().releaseUrl;
     if (url && /^https:\/\/github\.com\//i.test(url)) {
@@ -538,19 +634,59 @@ function setupIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle('ipshield:setAutoLaunch', async (event, enabled: boolean) => {
+  ipcMain.handle(IPC_CHANNELS.SET_AUTO_LAUNCH, async (event, enabled: boolean) => {
     if (!isAuthorizedSender(event)) throw new Error('Unauthorized sender');
     autoLaunchManager.setEnabled(Boolean(enabled));
     return broadcastSnapshot(true);
   });
 
-  ipcMain.handle('ipshield:toggleAutoLaunch', async event => {
+  ipcMain.handle(IPC_CHANNELS.TOGGLE_AUTO_LAUNCH, async event => {
     if (!isAuthorizedSender(event)) throw new Error('Unauthorized sender');
     autoLaunchManager.toggle();
     return broadcastSnapshot(true);
   });
 
-  ipcMain.handle('ipshield:quitApp', async event => {
+  ipcMain.handle(
+    IPC_CHANNELS.SET_RULE_LAUNCH_ON_ALLOWED_IP,
+    async (event, ruleId: string, enabled: boolean) => {
+      if (!isAuthorizedSender(event)) throw new Error('Unauthorized sender');
+      if (typeof ruleId === 'string' && ruleId.trim()) {
+        store.setRuleLaunchOnAllowedIp(ruleId.trim(), Boolean(enabled));
+      }
+      return runEnforcementCycle(true);
+    }
+  );
+
+  ipcMain.handle(IPC_CHANNELS.MIGRATE_RULE_AUTO_LAUNCH, async (event, ruleId: string) => {
+    if (!isAuthorizedSender(event)) throw new Error('Unauthorized sender');
+    if (typeof ruleId !== 'string' || !ruleId.trim()) {
+      throw new Error('Некорректный идентификатор правила');
+    }
+    const cleanId = ruleId.trim();
+    const rule = store.getState().rules.find(r => r.id === cleanId);
+    if (!rule) {
+      throw new Error('Правило не найдено');
+    }
+
+    const result = await startupGuard.removeSystemAutoLaunchForRule(rule);
+    store.setRuleLaunchOnAllowedIp(cleanId, true);
+    const snapshot = await runEnforcementCycle(true);
+
+    return {
+      snapshot,
+      removedCount: result.removedCount,
+      remainingSystemAutoLaunch: result.remainingSystemAutoLaunch,
+      requiresManualAction: result.requiresManualAction
+    };
+  });
+
+  ipcMain.handle(IPC_CHANNELS.OPEN_SYSTEM_LOGIN_ITEMS, async event => {
+    if (!isAuthorizedSender(event)) throw new Error('Unauthorized sender');
+    pendingLoginItemsRecheck = true;
+    return startupGuard.openSystemLoginItems();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.QUIT_APP, async event => {
     if (!isAuthorizedSender(event)) throw new Error('Unauthorized sender');
     await shutdown();
   });
@@ -589,16 +725,21 @@ async function shutdown(): Promise<void> {
 }
 
 app.whenReady().then(() => {
-  const iconPngPath = path.join(__dirname, '../../assets/icon.png');
-  if (process.platform === 'darwin' && app.dock && fs.existsSync(iconPngPath)) {
+  if (session?.defaultSession?.setPermissionRequestHandler) {
+    session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
+      callback(false);
+    });
+  }
+
+  if (process.platform === 'darwin' && app.dock && fs.existsSync(ICON_PNG_PATH)) {
     try {
-      app.dock.setIcon(iconPngPath);
+      app.dock.setIcon(ICON_PNG_PATH);
     } catch {
       // ignore
     }
   }
 
-  tray = new Tray(createShieldTrayIcon('#F59E0B'));
+  tray = new Tray(createShieldTrayIcon(SHIELD_TRAY_COLORS.IDLE));
   if (process.platform !== 'darwin') {
     tray.on('click', () => {
       showMainWindow();
@@ -613,14 +754,29 @@ app.whenReady().then(() => {
   });
   appUpdater.start();
 
+  const configuredPollMs = store.getState().settings.checkIntervalMs;
+  const pollIntervalMs =
+    typeof configuredPollMs === 'number' && Number.isFinite(configuredPollMs)
+      ? Math.max(TIMING.MIN_IP_POLL_MS, Math.min(TIMING.MAX_IP_POLL_MS, configuredPollMs))
+      : TIMING.DEFAULT_IP_POLL_MS;
+
   ipMonitor.onIpChange(() => {
     void runEnforcementCycle();
   });
-  ipMonitor.start(2500);
+  ipMonitor.start(pollIntervalMs);
+
+  // Immediately enforce protection on startup without waiting for the first timer tick
+  void runEnforcementCycle(true);
+  void startupGuard.refreshSystemEntries(true).then(() => broadcastSnapshot());
 
   enforceTimer = setInterval(() => {
     void runEnforcementCycle();
-  }, 1500);
+  }, TIMING.DEFAULT_ENFORCE_INTERVAL_MS);
+
+  // Pre-warm app scanner cache in background so opening "Add App" sheet is instant
+  setTimeout(() => {
+    void scanAvailableApps().catch(() => {});
+  }, TIMING.DEFAULT_ENFORCE_INTERVAL_MS);
 });
 
 app.on('activate', () => {

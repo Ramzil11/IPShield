@@ -7,12 +7,17 @@ import {
   applyIpv4Mask,
   isValidIpAddress,
   normalizeAndValidateDomain,
+  parseDomainInput,
   isSafeDataUrl,
   isDeniedSystemProcess,
-  validateAndSanitizeRule
+  validateAndSanitizeRule,
+  validateAndSanitizeIpEntry
 } from '../shared/validation';
 import { BRAND_ICONS } from '../shared/brandIcons';
-import { Store } from '../main/store';
+import { IPC_CHANNELS, PRESET_KEYS } from '../shared/constants';
+import { PRESET_DEFINITIONS } from '../shared/presets';
+import { computeShieldSummary, isRuleAllowed } from '../shared/status';
+import { Store, getDefaultRules } from '../main/store';
 import { DomainFirewall } from '../main/domainFirewall';
 import { ProcessGuard } from '../main/processGuard';
 import { IpMonitor } from '../main/ipMonitor';
@@ -23,6 +28,12 @@ import {
   selectBestAsset
 } from '../main/updater';
 import { AutoLaunchManager } from '../main/autoLaunch';
+import {
+  StartupGuard,
+  SystemAutoLaunchEntry,
+  matchRuleToSystemEntries,
+  resolveLaunchableAppPath
+} from '../main/startupGuard';
 import { scanAvailableApps } from '../main/appScanner';
 import { ShieldRule } from '../shared/types';
 
@@ -698,18 +709,25 @@ describe('IPShield Test Suite (Vitest)', () => {
     expect(geminiPreset?.presetKey).toBe('gemini');
     expect(geminiPreset?.iconDataUrl).toBe(BRAND_ICONS.gemini);
 
-    // Processes cover Gemini CLI, Antigravity App, Antigravity IDE, agy CLI & language servers
+    // Processes cover Gemini CLI, Antigravity App, Antigravity IDE, Antigravity Manager, agy CLI & language servers
     for (const proc of [
       'gemini',
+      'gemini.exe',
       '@google/gemini-cli',
       'Antigravity',
       'Antigravity.exe',
       'Antigravity IDE',
       'Antigravity IDE.exe',
       'antigravity-ide',
+      'antigravity-cli',
+      'antigravity-cli.exe',
       'agy',
       'agy.exe',
+      'agentapi',
       'agy-desktop-helper',
+      'agy-desktop-script',
+      'agy-desktop-rtc',
+      'am-gui',
       'language_server_macos_arm',
       'language_server_windows_x64.exe',
       'language_server_linux_x64'
@@ -718,30 +736,43 @@ describe('IPShield Test Suite (Vitest)', () => {
     }
 
     // All preset domains must be valid and include Gemini + Antigravity API endpoints
-    expect(geminiPreset!.domains.length).toBeGreaterThanOrEqual(15);
+    expect(geminiPreset!.domains.length).toBeGreaterThanOrEqual(24);
     for (const domain of geminiPreset!.domains) {
       expect(normalizeAndValidateDomain(domain), `Domain ${domain} should be valid`).toBe(domain);
     }
     for (const expectedDomain of [
       'gemini.google.com',
       'aistudio.google.com',
+      'ai.google.dev',
       'generativelanguage.googleapis.com',
+      'alkalimakersuiteapplets.pa.googleapis.com',
       'antigravity.google',
       'antigravity.google.com',
+      'antigravity.goog',
       'antigravity-unleash.goog',
       'antigravity-pa.googleapis.com',
+      'antigravity-cli-auto-updater-974169037036.us-central1.run.app',
+      'antigravity-hub-auto-updater-974169037036.us-central1.run.app',
+      'antigravity-ide-auto-updater-974169037036.us-central1.run.app',
       'cloudcode-pa.googleapis.com',
       'daily-cloudcode-pa.googleapis.com',
       'daily-cloudcode-pa.sandbox.googleapis.com',
+      'preprod-daily-cloudcode-pa.sandbox.googleapis.com',
       'autopush-cloudcode-pa.sandbox.googleapis.com',
       'aicode.googleapis.com',
       'businessaicode.googleapis.com',
+      'autopush-aicode.sandbox.googleapis.com',
+      'preprod-aicode.sandbox.googleapis.com',
       'cloudaicompanion.googleapis.com',
       'geminicloudassist.googleapis.com',
       'aiplatform.googleapis.com'
     ]) {
       expect(geminiPreset?.domains).toContain(expectedDomain);
     }
+    // Must not block generic Google services
+    expect(geminiPreset?.domains).not.toContain('accounts.google.com');
+    expect(geminiPreset?.domains).not.toContain('www.google.com');
+    expect(geminiPreset?.domains).not.toContain('oauth2.googleapis.com');
 
     // Verify ProcessGuard freezes Antigravity IDE (Electron binary), Antigravity App, language_server & agy CLI
     // without touching unrelated Electron apps (e.g. VS Code)
@@ -749,6 +780,8 @@ describe('IPShield Test Suite (Vitest)', () => {
     const dummyApp = spawn(process.execPath, ['-e', 'setInterval(() => {}, 500)'], { stdio: 'ignore' });
     const dummyLs = spawn(process.execPath, ['-e', 'setInterval(() => {}, 500)'], { stdio: 'ignore' });
     const dummyCli = spawn(process.execPath, ['-e', 'setInterval(() => {}, 500)'], { stdio: 'ignore' });
+    const dummyRtc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 500)'], { stdio: 'ignore' });
+    const dummyManager = spawn(process.execPath, ['-e', 'setInterval(() => {}, 500)'], { stdio: 'ignore' });
     const dummyVsCode = spawn(process.execPath, ['-e', 'setInterval(() => {}, 500)'], { stdio: 'ignore' });
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ipshield-antigravity-test-'));
@@ -780,6 +813,18 @@ describe('IPShield Test Suite (Vitest)', () => {
           args: '/Users/dev/.local/bin/agy'
         },
         {
+          pid: dummyRtc.pid as number,
+          ppid: 1,
+          comm: '/Applications/Antigravity.app/Contents/Resources/bin/agy-desktop-rtc',
+          args: '/Applications/Antigravity.app/Contents/Resources/bin/agy-desktop-rtc'
+        },
+        {
+          pid: dummyManager.pid as number,
+          ppid: 1,
+          comm: '/Applications/Antigravity Manager.app/Contents/MacOS/am-gui',
+          args: '/Applications/Antigravity Manager.app/Contents/MacOS/am-gui'
+        },
+        {
           pid: dummyVsCode.pid as number,
           ppid: 1,
           comm: '/Applications/Visual Studio Code.app/Contents/MacOS/Electron',
@@ -798,7 +843,7 @@ describe('IPShield Test Suite (Vitest)', () => {
         appPaths:
           geminiPreset!.appPaths.length > 0
             ? geminiPreset!.appPaths
-            : ['Antigravity.app', 'Antigravity IDE.app'],
+            : ['Antigravity.app', 'Antigravity IDE.app', 'Antigravity Manager.app'],
         processes: geminiPreset!.processes,
         domains: geminiPreset!.domains
       };
@@ -809,6 +854,8 @@ describe('IPShield Test Suite (Vitest)', () => {
       expect(frozenPids).toContain(dummyApp.pid);
       expect(frozenPids).toContain(dummyLs.pid);
       expect(frozenPids).toContain(dummyCli.pid);
+      expect(frozenPids).toContain(dummyRtc.pid);
+      expect(frozenPids).toContain(dummyManager.pid);
       expect(frozenPids).not.toContain(dummyVsCode.pid);
 
       // Verify DomainFirewall blocks Antigravity endpoints properly
@@ -819,19 +866,593 @@ describe('IPShield Test Suite (Vitest)', () => {
       const blockedHosts = fs.readFileSync(mockHosts, 'utf-8');
       expect(blockedHosts).toContain('0.0.0.0 antigravity.google');
       expect(blockedHosts).toContain('0.0.0.0 www.antigravity.google');
+      expect(blockedHosts).toContain('0.0.0.0 antigravity.goog');
+      expect(blockedHosts).toContain('0.0.0.0 ai.google.dev');
       expect(blockedHosts).toContain('0.0.0.0 cloudcode-pa.googleapis.com');
       expect(blockedHosts).toContain('0.0.0.0 daily-cloudcode-pa.googleapis.com');
       expect(blockedHosts).toContain('0.0.0.0 aicode.googleapis.com');
+      expect(blockedHosts).toContain('0.0.0.0 autopush-aicode.sandbox.googleapis.com');
       expect(blockedHosts).toContain('0.0.0.0 antigravity-unleash.goog');
+      expect(blockedHosts).toContain(
+        '0.0.0.0 antigravity-cli-auto-updater-974169037036.us-central1.run.app'
+      );
     } finally {
       await guard.unfreezeAll();
       dummyIde.kill('SIGKILL');
       dummyApp.kill('SIGKILL');
       dummyLs.kill('SIGKILL');
       dummyCli.kill('SIGKILL');
+      dummyRtc.kill('SIGKILL');
+      dummyManager.kill('SIGKILL');
       dummyVsCode.kill('SIGKILL');
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('14. Fail-Closed IP Binding Defaults, Label Rename, Atomic setRuleIps, Security Hardening & Built Renderer', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ipshield-ux-store-test-'));
+    const configFile = path.join(tmpDir, 'config.json');
+    const store = new Store(configFile, false);
+
+    const claude = store.addRule({
+      name: 'Claude',
+      type: 'preset',
+      presetKey: 'claude',
+      iconDataUrl: BRAND_ICONS.claude,
+      appPaths: ['/Applications/Claude.app'],
+      processes: ['Claude'],
+      domains: ['claude.ai']
+    });
+    const cursor = store.addRule({
+      name: 'Cursor',
+      type: 'preset',
+      presetKey: 'cursor',
+      iconDataUrl: BRAND_ICONS.cursor,
+      appPaths: ['/Applications/Cursor.app'],
+      processes: ['Cursor'],
+      domains: ['cursor.com']
+    });
+
+    // 1. Fail-closed: adding an IP with explicit ruleIds: [] or omitted ruleIds attaches 0 rules
+    store.addOrUpdateIp({ ip: '45.91.22.10', label: 'США #1', ruleIds: [] });
+    store.addOrUpdateIp({ ip: '212.45.10.8', label: 'Офис' });
+
+    expect(store.getState().ips.find(i => i.ip === '45.91.22.10')?.ruleIds).toEqual([]);
+    expect(store.getState().ips.find(i => i.ip === '212.45.10.8')?.ruleIds).toEqual([]);
+
+    // 2. Atomic setRuleIps: select subset, isolate other rules, ignore unknown ruleId/IP
+    store.setRuleIps(cursor.id, ['45.91.22.10']);
+    store.setRuleIps(claude.id, ['45.91.22.10', '212.45.10.8', '99.99.99.99']);
+    expect(store.getState().ips.find(i => i.ip === '45.91.22.10')?.ruleIds).toEqual([
+      cursor.id,
+      claude.id
+    ]);
+    expect(store.getState().ips.find(i => i.ip === '212.45.10.8')?.ruleIds).toEqual([claude.id]);
+    store.setRuleIps('non-existent-rule', ['45.91.22.10']);
+    expect(store.getState().ips.find(i => i.ip === '45.91.22.10')?.ruleIds).toEqual([
+      cursor.id,
+      claude.id
+    ]);
+
+    // 3. Blocker regression: IPC-style validateAndSanitizeIpEntry + label-only rename MUST preserve ruleIds
+    const renamePayload: { ip: string; label?: string; ruleIds?: string[] } = {
+      ip: '45.91.22.10',
+      label: 'США Основной'
+    };
+    const { valid: renameValid, entry: renameEntry } = validateAndSanitizeIpEntry(renamePayload);
+    expect(renameValid).toBe(true);
+    store.addOrUpdateIp({
+      ip: renameEntry!.ip,
+      label: typeof renamePayload.label === 'string' ? renameEntry!.label : undefined,
+      ruleIds: Array.isArray(renamePayload.ruleIds) ? renameEntry!.ruleIds : undefined
+    });
+    const us1Renamed = store.getState().ips.find(i => i.ip === '45.91.22.10');
+    expect(us1Renamed?.label).toBe('США Основной');
+    expect(us1Renamed?.ruleIds).toEqual([cursor.id, claude.id]);
+
+    // 4. toggleRuleOnIp rejects orphan/unknown ruleId
+    store.toggleRuleOnIp('45.91.22.10', 'ghost-rule-id');
+    expect(store.getState().ips.find(i => i.ip === '45.91.22.10')?.ruleIds).toEqual([
+      cursor.id,
+      claude.id
+    ]);
+
+    // 5. Explicit ruleIds replacement & clear-all
+    store.addOrUpdateIp({ ip: '45.91.22.10', ruleIds: [claude.id, 'invalid-id'] });
+    expect(store.getState().ips.find(i => i.ip === '45.91.22.10')?.ruleIds).toEqual([claude.id]);
+    store.addOrUpdateIp({ ip: '45.91.22.10', ruleIds: [] });
+    expect(store.getState().ips.find(i => i.ip === '45.91.22.10')?.ruleIds).toEqual([]);
+    store.setRuleIps(claude.id, []);
+    expect(store.getState().ips.every(i => !i.ruleIds.includes(claude.id))).toBe(true);
+
+    // 6. Security High #1: System appPaths / .app / trailing slash deny-list & empty rule rejection
+    expect(isDeniedSystemProcess('/System/Library/CoreServices/Finder.app')).toBe(true);
+    expect(isDeniedSystemProcess('Finder.app')).toBe(true);
+    expect(isDeniedSystemProcess('/System/')).toBe(true);
+    expect(isDeniedSystemProcess('/')).toBe(true);
+    expect(isDeniedSystemProcess('/Applications/')).toBe(true);
+    expect(isDeniedSystemProcess('C:\\Windows\\')).toBe(true);
+    expect(isDeniedSystemProcess('C:\\Windows\\explorer.exe\\')).toBe(true);
+    expect(isDeniedSystemProcess('/Applications/Claude.app')).toBe(false);
+
+    const maliciousAppPathRule = validateAndSanitizeRule({
+      name: 'System DoS',
+      type: 'app',
+      appPaths: ['/System/Library/CoreServices/Finder.app', '/', '/System/'],
+      processes: [],
+      domains: []
+    });
+    expect(maliciousAppPathRule.valid).toBe(false);
+
+    // 7. Security High #2: __proto__ / prototype pollution ID rejection & addRule unique ID guarantee
+    const protoRule = validateAndSanitizeRule({
+      id: '__proto__',
+      name: 'Proto Test',
+      type: 'domain',
+      domains: ['example.com']
+    });
+    expect(protoRule.valid).toBe(true);
+    expect(protoRule.rule?.id).not.toBe('__proto__');
+
+    const dupRule = store.addRule({
+      id: claude.id,
+      name: 'Collision Attempt',
+      type: 'domain',
+      presetKey: null,
+      iconDataUrl: null,
+      appPaths: [],
+      processes: [],
+      domains: ['example.org']
+    });
+    expect(dupRule.id).not.toBe(claude.id);
+
+    // 8. Security Low #5: Base64 SVG with <script> or <foreignObject> rejected; parseDomainInput works
+    const evilB64Svg = `data:image/svg+xml;base64,${Buffer.from('<svg><script>alert(1)</script></svg>').toString('base64')}`;
+    const evilForeignObjSvg = `data:image/svg+xml;base64,${Buffer.from('<svg><foreignObject></foreignObject></svg>').toString('base64')}`;
+    expect(isSafeDataUrl(evilB64Svg)).toBe(false);
+    expect(isSafeDataUrl(evilForeignObjSvg)).toBe(false);
+    expect(parseDomainInput('https://crm.company.ru/login, api.company.ru')).toEqual([
+      'crm.company.ru',
+      'api.company.ru'
+    ]);
+    expect(parseDomainInput('bad domain!')).toBeNull();
+
+    // 9. Verify built React renderer output is file:// & strict-CSP safe
+    const builtHtmlPath = path.resolve(__dirname, '../../dist/renderer/index.html');
+    expect(fs.existsSync(builtHtmlPath)).toBe(true);
+    const html = fs.readFileSync(builtHtmlPath, 'utf-8');
+    expect(html).toContain("default-src 'none'");
+    expect(html).toContain("script-src 'self'");
+    expect(html).toContain("connect-src 'none'");
+    expect(html).not.toContain('unsafe-eval');
+    expect(html).not.toContain('type="module"');
+    expect(html).not.toContain('crossorigin');
+    expect(html).toContain('./assets/app.js');
+    expect(html).toContain('./assets/style.css');
+    expect(fs.existsSync(path.resolve(__dirname, '../../dist/renderer/assets/app.js'))).toBe(true);
+    expect(fs.existsSync(path.resolve(__dirname, '../../dist/renderer/assets/style.css'))).toBe(true);
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('15. StartupGuard OS Auto-Launch Detection, Migration, Fallback & Managed App Launch', async () => {
+    const claudeRule: ShieldRule = {
+      id: 'rule-claude',
+      name: 'Claude',
+      type: 'preset',
+      presetKey: 'claude',
+      iconDataUrl: BRAND_ICONS.claude,
+      appPaths: ['/Applications/Claude.app'],
+      processes: ['Claude', 'claude'],
+      domains: ['claude.ai'],
+      launchOnAllowedIp: true
+    };
+    const domainRule: ShieldRule = {
+      id: 'rule-domain',
+      name: 'Корп. админка',
+      type: 'domain',
+      presetKey: null,
+      iconDataUrl: BRAND_ICONS.domain,
+      appPaths: [],
+      processes: [],
+      domains: ['crm.company.ru']
+    };
+
+    let mockEntries: SystemAutoLaunchEntry[] = [
+      {
+        source: 'macos-login-item',
+        id: 'Claude',
+        name: 'Claude',
+        targetPath: '/Applications/Claude.app'
+      },
+      {
+        source: 'macos-login-item',
+        id: 'IPShield',
+        name: 'IPShield',
+        targetPath: '/Applications/IPShield.app'
+      },
+      {
+        source: 'macos-login-item',
+        id: 'Raycast',
+        name: 'Raycast',
+        targetPath: '/Applications/Raycast.app'
+      }
+    ];
+
+    // 1. Matching accuracy: matches Claude, ignores IPShield & unrelated apps & domain-only rules
+    expect(matchRuleToSystemEntries(claudeRule, mockEntries)).toHaveLength(1);
+    expect(matchRuleToSystemEntries(domainRule, mockEntries)).toHaveLength(0);
+    expect(
+      resolveLaunchableAppPath(
+        claudeRule,
+        'darwin',
+        p => p === '/Applications/Claude.app'
+      )
+    ).toBe('/Applications/Claude.app');
+    expect(resolveLaunchableAppPath(domainRule, 'darwin', () => true)).toBeNull();
+
+    // 2. StartupGuard detection + programmatic migration
+    const launchedPaths: string[] = [];
+    let isClaudeRunning = false;
+    const guard = new StartupGuard({
+      platform: 'darwin',
+      adapter: {
+        listSystemEntries: async () => [...mockEntries],
+        removeSystemEntry: async entry => {
+          mockEntries = mockEntries.filter(e => e.id !== entry.id);
+          return true;
+        },
+        isRuleRunning: async () => isClaudeRunning,
+        launchAppPath: async appPath => {
+          launchedPaths.push(appPath);
+          return true;
+        },
+        pathExists: p => p === '/Applications/Claude.app'
+      }
+    });
+
+    await guard.refreshSystemEntries(true);
+    expect(guard.getSystemAutoLaunchMap([claudeRule, domainRule])).toEqual({
+      'rule-claude': true,
+      'rule-domain': false
+    });
+
+    const migrated = await guard.removeSystemAutoLaunchForRule(claudeRule);
+    expect(migrated.removedCount).toBe(1);
+    expect(migrated.remainingSystemAutoLaunch).toBe(false);
+    expect(migrated.requiresManualAction).toBe(false);
+    expect(guard.getSystemAutoLaunchMap([claudeRule])['rule-claude']).toBe(false);
+
+    // 3. Managed app launch: blocked IP -> no launch; allowed IP -> launches once; repeated calls -> no duplicate
+    const launchedWhileBlocked = await guard.launchManagedAppsIfNeeded([claudeRule], {
+      'rule-claude': false
+    });
+    expect(launchedWhileBlocked).toEqual([]);
+    expect(launchedPaths).toEqual([]);
+
+    const launchedWhileAllowed = await guard.launchManagedAppsIfNeeded([claudeRule], {
+      'rule-claude': true
+    });
+    expect(launchedWhileAllowed).toEqual(['rule-claude']);
+    expect(launchedPaths).toEqual(['/Applications/Claude.app']);
+
+    // Second enforcement cycle must not relaunch
+    const launchedAgain = await guard.launchManagedAppsIfNeeded([claudeRule], {
+      'rule-claude': true
+    });
+    expect(launchedAgain).toEqual([]);
+    expect(launchedPaths).toHaveLength(1);
+
+    // If app is already running after forgetRule, must mark session and skip launching
+    guard.forgetRule('rule-claude');
+    isClaudeRunning = true;
+    const skippedRunning = await guard.launchManagedAppsIfNeeded([claudeRule], {
+      'rule-claude': true
+    });
+    expect(skippedRunning).toEqual([]);
+    expect(launchedPaths).toHaveLength(1);
+
+    // 4. Restricted SMAppService fallback when OS refuses removal
+    const restrictedGuard = new StartupGuard({
+      platform: 'darwin',
+      adapter: {
+        listSystemEntries: async () => [
+          {
+            source: 'macos-login-item',
+            id: 'Claude',
+            name: 'Claude',
+            targetPath: '/Applications/Claude.app'
+          }
+        ],
+        removeSystemEntry: async () => false,
+        pathExists: () => true
+      }
+    });
+    const fallbackRes = await restrictedGuard.removeSystemAutoLaunchForRule(claudeRule);
+    expect(fallbackRes.remainingSystemAutoLaunch).toBe(true);
+    expect(fallbackRes.requiresManualAction).toBe(true);
+
+    // 5. Store persistence & validation for launchOnAllowedIp
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ipshield-startup-store-'));
+    const configFile = path.join(tmpDir, 'config.json');
+    const store = new Store(configFile, false);
+    const added = store.addRule({
+      name: 'Claude',
+      type: 'app',
+      presetKey: null,
+      iconDataUrl: BRAND_ICONS.claude,
+      appPaths: ['/Applications/Claude.app'],
+      processes: ['Claude'],
+      domains: []
+    });
+    expect(added.launchOnAllowedIp).toBeUndefined();
+
+    store.setRuleLaunchOnAllowedIp(added.id, true);
+    const reloaded = new Store(configFile, false);
+    expect(reloaded.getState().rules[0].launchOnAllowedIp).toBe(true);
+
+    reloaded.setRuleLaunchOnAllowedIp(added.id, false);
+    expect(reloaded.getState().rules[0].launchOnAllowedIp).toBeUndefined();
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('16. Codex & ChatGPT Preset Coverage (Desktop App, CLI, Daemon, Helpers & OpenAI Endpoints)', async () => {
+    const detected = await scanAvailableApps();
+    const codexPreset = detected.find(item => item.id === 'preset-codex');
+    expect(codexPreset).toBeDefined();
+    expect(codexPreset?.name).toBe('Codex & ChatGPT');
+    expect(codexPreset?.presetKey).toBe('codex');
+    expect(codexPreset?.iconDataUrl).toBe(BRAND_ICONS.codex);
+
+    // Processes cover Codex Desktop, Codex CLI, helper daemons, ChatGPT Desktop
+    for (const proc of [
+      'Codex',
+      'Codex.exe',
+      'codex',
+      'codex.exe',
+      '@openai/codex',
+      'codex-exec-server',
+      'codex-exec-server.exe',
+      'codex-code-mode-host',
+      'codex-code-mode-host.exe',
+      'codex-voice-host',
+      'codex-voice-host.exe',
+      'codex-responses-api-proxy',
+      'ChatGPT',
+      'ChatGPT.exe'
+    ]) {
+      expect(codexPreset?.processes).toContain(proc);
+    }
+
+    // All preset domains must be valid and cover OpenAI / ChatGPT / Codex endpoints
+    expect(codexPreset!.domains.length).toBeGreaterThanOrEqual(20);
+    for (const domain of codexPreset!.domains) {
+      expect(normalizeAndValidateDomain(domain), `Domain ${domain} should be valid`).toBe(domain);
+    }
+    for (const expectedDomain of [
+      'chatgpt.com',
+      'www.chatgpt.com',
+      'chat.openai.com',
+      'ab.chatgpt.com',
+      'ws.chatgpt.com',
+      'realtime.chatgpt.com',
+      'codex-cloud-backend.chatgpt.com',
+      'codex-portals.api.openai.com',
+      'openai.com',
+      'www.openai.com',
+      'api.openai.com',
+      'platform.openai.com',
+      'developers.openai.com',
+      'auth.openai.com',
+      'auth0.openai.com',
+      'api.openai.org',
+      'auth.api.openai.org',
+      'platform.api.openai.org',
+      'cdn.oaistatic.com',
+      'persistent.oaistatic.com',
+      'files.oaiusercontent.com'
+    ]) {
+      expect(codexPreset?.domains).toContain(expectedDomain);
+    }
+    // Must not block unrelated services
+    expect(codexPreset?.domains).not.toContain('github.com');
+    expect(codexPreset?.domains).not.toContain('api.github.com');
+
+    // Default rule in store.ts stays in sync with preset-codex
+    const defaultCodex = getDefaultRules().find(r => r.id === 'default-codex');
+    expect(defaultCodex).toBeDefined();
+    expect(defaultCodex?.processes).toEqual(codexPreset?.processes);
+    expect(defaultCodex?.domains).toEqual(codexPreset?.domains);
+
+    // Verify ProcessGuard freezes Codex CLI, app-server daemon, helper binaries, Codex.app & ChatGPT.app
+    // without touching unrelated Electron apps or helpers with --codex-* flags
+    const dummyCli = spawn(process.execPath, ['-e', 'setInterval(() => {}, 500)'], { stdio: 'ignore' });
+    const dummyDaemon = spawn(process.execPath, ['-e', 'setInterval(() => {}, 500)'], { stdio: 'ignore' });
+    const dummyExecServer = spawn(process.execPath, ['-e', 'setInterval(() => {}, 500)'], { stdio: 'ignore' });
+    const dummyCodeHost = spawn(process.execPath, ['-e', 'setInterval(() => {}, 500)'], { stdio: 'ignore' });
+    const dummyVoiceHost = spawn(process.execPath, ['-e', 'setInterval(() => {}, 500)'], { stdio: 'ignore' });
+    const dummyCodexApp = spawn(process.execPath, ['-e', 'setInterval(() => {}, 500)'], { stdio: 'ignore' });
+    const dummyChatGpt = spawn(process.execPath, ['-e', 'setInterval(() => {}, 500)'], { stdio: 'ignore' });
+    const dummyCmuxCua = spawn(process.execPath, ['-e', 'setInterval(() => {}, 500)'], { stdio: 'ignore' });
+    const dummyVsCode = spawn(process.execPath, ['-e', 'setInterval(() => {}, 500)'], { stdio: 'ignore' });
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ipshield-codex-test-'));
+    const guard = new ProcessGuard({
+      recoveryFilePath: path.join(tmpDir, 'recovery.json'),
+      customProcessLister: async () => [
+        {
+          pid: dummyCli.pid as number,
+          ppid: 1,
+          comm: '/opt/homebrew/bi',
+          args: '/opt/homebrew/bin/codex resume 01a1eebd -a never'
+        },
+        {
+          pid: dummyDaemon.pid as number,
+          ppid: 1,
+          comm: '/Users/dev/.code',
+          args: '/Users/dev/.codex/packages/app-server-daemon/releases/0.175.0-aarch64-apple-darwin/bin/codex app-server --listen unix://'
+        },
+        {
+          pid: dummyExecServer.pid as number,
+          ppid: 1,
+          comm: '/opt/homebrew/Ca',
+          args: '/opt/homebrew/Caskroom/codex/0.170.0/bin/codex-exec-server'
+        },
+        {
+          pid: dummyCodeHost.pid as number,
+          ppid: 1,
+          comm: '/opt/homebrew/Ca',
+          args: '/opt/homebrew/Caskroom/codex/0.170.0/bin/codex-code-mode-host'
+        },
+        {
+          pid: dummyVoiceHost.pid as number,
+          ppid: 1,
+          comm: '/opt/homebrew/Ca',
+          args: '/opt/homebrew/Caskroom/codex/0.170.0/codex-resources/voice/bin/codex-voice-host'
+        },
+        {
+          pid: dummyCodexApp.pid as number,
+          ppid: 1,
+          comm: '/Applications/Co',
+          args: '/Applications/Codex.app/Contents/MacOS/Electron'
+        },
+        {
+          pid: dummyChatGpt.pid as number,
+          ppid: 1,
+          comm: '/Applications/Ch',
+          args: '/Applications/ChatGPT.app/Contents/MacOS/ChatGPT'
+        },
+        {
+          pid: dummyCmuxCua.pid as number,
+          ppid: 1,
+          comm: '/Users/dev/Libra',
+          args: '/Users/dev/Library/Application Support/cmux/cmux-cua serve --codex-computer-use-compat'
+        },
+        {
+          pid: dummyVsCode.pid as number,
+          ppid: 1,
+          comm: '/Applications/Vi',
+          args: '/Applications/Visual Studio Code.app/Contents/MacOS/Electron'
+        }
+      ]
+    });
+
+    try {
+      const rule: ShieldRule = {
+        id: 'rule-codex-chatgpt',
+        name: codexPreset!.name,
+        type: 'preset',
+        presetKey: 'codex',
+        iconDataUrl: codexPreset!.iconDataUrl,
+        appPaths:
+          codexPreset!.appPaths.length > 0
+            ? codexPreset!.appPaths
+            : ['Codex.app', 'ChatGPT.app'],
+        processes: codexPreset!.processes,
+        domains: codexPreset!.domains
+      };
+
+      const frozen = await guard.enforce([rule], { 'rule-codex-chatgpt': false });
+      const frozenPids = frozen['rule-codex-chatgpt'] || [];
+      expect(frozenPids).toContain(dummyCli.pid);
+      expect(frozenPids).toContain(dummyDaemon.pid);
+      expect(frozenPids).toContain(dummyExecServer.pid);
+      expect(frozenPids).toContain(dummyCodeHost.pid);
+      expect(frozenPids).toContain(dummyVoiceHost.pid);
+      expect(frozenPids).toContain(dummyCodexApp.pid);
+      expect(frozenPids).toContain(dummyChatGpt.pid);
+      expect(frozenPids).not.toContain(dummyCmuxCua.pid);
+      expect(frozenPids).not.toContain(dummyVsCode.pid);
+
+      // Verify DomainFirewall blocks OpenAI / Codex endpoints properly
+      const mockHosts = path.join(tmpDir, 'hosts');
+      fs.writeFileSync(mockHosts, '127.0.0.1 localhost\n', 'utf-8');
+      const firewall = new DomainFirewall(mockHosts, true);
+      await firewall.syncDomains([rule], { 'rule-codex-chatgpt': false });
+      const blockedHosts = fs.readFileSync(mockHosts, 'utf-8');
+      expect(blockedHosts).toContain('0.0.0.0 chatgpt.com');
+      expect(blockedHosts).toContain('0.0.0.0 ab.chatgpt.com');
+      expect(blockedHosts).toContain('0.0.0.0 codex-cloud-backend.chatgpt.com');
+      expect(blockedHosts).toContain('0.0.0.0 codex-portals.api.openai.com');
+      expect(blockedHosts).toContain('0.0.0.0 api.openai.com');
+      expect(blockedHosts).toContain('0.0.0.0 api.openai.org');
+      expect(blockedHosts).toContain('0.0.0.0 auth.api.openai.org');
+      expect(blockedHosts).toContain('0.0.0.0 persistent.oaistatic.com');
+    } finally {
+      await guard.unfreezeAll();
+      dummyCli.kill('SIGKILL');
+      dummyDaemon.kill('SIGKILL');
+      dummyExecServer.kill('SIGKILL');
+      dummyCodeHost.kill('SIGKILL');
+      dummyVoiceHost.kill('SIGKILL');
+      dummyCodexApp.kill('SIGKILL');
+      dummyChatGpt.kill('SIGKILL');
+      dummyCmuxCua.kill('SIGKILL');
+      dummyVsCode.kill('SIGKILL');
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('17. Shared Constants, Status Summary, Preset Consistency & Updater Guardrails', async () => {
+    // 1. Every PRESET_DEFINITION key must be registered in PRESET_KEYS and accepted by validateAndSanitizeRule
+    expect(PRESET_DEFINITIONS.map(p => p.presetKey)).toEqual([...PRESET_KEYS]);
+    for (const preset of PRESET_DEFINITIONS) {
+      const { valid, rule } = validateAndSanitizeRule({
+        name: preset.shortName,
+        type: 'preset',
+        presetKey: preset.presetKey,
+        iconDataUrl: preset.defaultIcon,
+        appPaths: [],
+        processes: preset.processes,
+        domains: preset.domains
+      });
+      expect(valid).toBe(true);
+      expect(rule?.presetKey).toBe(preset.presetKey);
+    }
+
+    // 2. IPC_CHANNELS must have unique channel identifiers
+    const channelValues = Object.values(IPC_CHANNELS);
+    expect(new Set(channelValues).size).toBe(channelValues.length);
+
+    // 3. isRuleAllowed must be prototype-safe
+    expect(isRuleAllowed({ r1: true }, 'r1')).toBe(true);
+    expect(isRuleAllowed({ r1: false }, 'r1')).toBe(false);
+    expect(isRuleAllowed({}, 'toString')).toBe(false);
+    expect(isRuleAllowed({}, '__proto__')).toBe(false);
+
+    // 4. computeShieldSummary must agree across all 4 states
+    expect(computeShieldSummary([], {}).state).toBe('idle');
+    expect(computeShieldSummary([], {}).statusText).toBe('Нет правил');
+
+    const rules = [{ id: 'a' }, { id: 'b' }];
+    expect(computeShieldSummary(rules, { a: { allowed: true }, b: { allowed: true } })).toMatchObject({
+      state: 'open',
+      openCount: 2,
+      totalRules: 2,
+      statusText: 'Активен'
+    });
+    expect(computeShieldSummary(rules, { a: { allowed: true }, b: { allowed: false } })).toMatchObject({
+      state: 'partial',
+      openCount: 1,
+      totalRules: 2,
+      statusText: 'Открыто 1 из 2'
+    });
+    expect(computeShieldSummary(rules, { a: { allowed: false }, b: { allowed: false } })).toMatchObject({
+      state: 'blocked',
+      openCount: 0,
+      totalRules: 2,
+      statusText: 'Заблокировано'
+    });
+
+    // 5. AppUpdater.applyUpdateAndRestart returns false & skips cleanup when phase !== 'ready'
+    const updater = new AppUpdater({ currentVersion: '1.0.6' });
+    let cleanupCalled = false;
+    const applied = await updater.applyUpdateAndRestart(async () => {
+      cleanupCalled = true;
+    });
+    expect(applied).toBe(false);
+    expect(cleanupCalled).toBe(false);
   });
 });
 

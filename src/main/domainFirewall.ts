@@ -2,18 +2,38 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { execFile } from 'child_process';
-import { app } from 'electron';
 import { ShieldRule } from '../shared/types';
+import { isRuleAllowed } from '../shared/status';
 import { normalizeAndValidateDomain } from '../shared/validation';
+import { flushUserDnsCache, getUserDataDir } from './systemUtils';
 
 const BLOCK_START = '# >>> IPSHIELD START >>>';
 const BLOCK_END = '# <<< IPSHIELD END <<<';
+const SAFE_USERNAME_REGEX = /^[a-zA-Z0-9._-]+$/;
+
+function buildMacAclAppleScript(hostsPath: string, username: string, grant: boolean): string {
+  const flag = grant ? '+a' : '-a';
+  const aclEntry = `user:${username} allow write,append`;
+  const escapedAcl = aclEntry.replace(/["\\]/g, '\\$&');
+  const escapedPath = hostsPath.replace(/["\\]/g, '\\$&');
+  return `do shell script "/bin/chmod ${flag} " & quoted form of "${escapedAcl}" & " " & quoted form of "${escapedPath}" with administrator privileges`;
+}
+
+function buildWinAclPowerShell(hostsPath: string, username: string, grant: boolean): string {
+  const escapedPath = hostsPath.replace(/'/g, "''");
+  const escapedUser = username.replace(/'/g, "''");
+  const args = grant
+    ? `('"' + '${escapedPath}' + '"', '/grant', '"' + '${escapedUser}' + ':(M)"')`
+    : `('"' + '${escapedPath}' + '"', '/remove:g', '"' + '${escapedUser}' + '"')`;
+  return `Start-Process icacls -ArgumentList ${args} -Verb RunAs -WindowStyle Hidden -Wait`;
+}
 
 export class DomainFirewall {
   private lastSignature: string = '__INIT__';
   private elevatedReady: boolean = false;
   private lastError: string | null = null;
   private isApplying: boolean = false;
+  private pendingSync: { rules: ShieldRule[]; allowedMap: Record<string, boolean> } | null = null;
   private customHostsPath?: string;
   private skipDnsFlush: boolean = false;
 
@@ -65,16 +85,13 @@ export class DomainFirewall {
     const username = os.userInfo().username;
 
     // Strict validation of username to avoid shell injection
-    if (!/^[a-zA-Z0-9._-]+$/.test(username)) {
+    if (!SAFE_USERNAME_REGEX.test(username)) {
       this.lastError = 'Недопустимое имя пользователя операционной системы';
       return false;
     }
 
     if (process.platform === 'darwin') {
-      const aclEntry = `user:${username} allow write,append`;
-      const escapedAcl = aclEntry.replace(/["\\]/g, '\\$&');
-      const escapedPath = hostsPath.replace(/["\\]/g, '\\$&');
-      const appleScript = `do shell script "/bin/chmod +a " & quoted form of "${escapedAcl}" & " " & quoted form of "${escapedPath}" with administrator privileges`;
+      const appleScript = buildMacAclAppleScript(hostsPath, username, true);
 
       return new Promise(resolve => {
         execFile('osascript', ['-e', appleScript], err => {
@@ -90,9 +107,9 @@ export class DomainFirewall {
         });
       });
     } else if (process.platform === 'win32') {
-      const psCmd = `Start-Process icacls -ArgumentList ('"' + '${hostsPath.replace(/'/g, "''")}' + '"', '/grant', '"' + '${username.replace(/'/g, "''")}' + ':(M)"') -Verb RunAs -WindowStyle Hidden -Wait`;
+      const psCmd = buildWinAclPowerShell(hostsPath, username, true);
       return new Promise(resolve => {
-        execFile('powershell.exe', ['-NoProfile', '-Command', psCmd], err => {
+        execFile('powershell.exe', ['-NoProfile', '-Command', psCmd], { windowsHide: true }, err => {
           if (err) {
             this.lastError = 'Не выданы права администратора';
             resolve(false);
@@ -116,7 +133,7 @@ export class DomainFirewall {
     const hostsPath = this.getHostsPath();
     const username = os.userInfo().username;
 
-    if (!/^[a-zA-Z0-9._-]+$/.test(username)) {
+    if (!SAFE_USERNAME_REGEX.test(username)) {
       return false;
     }
 
@@ -124,10 +141,7 @@ export class DomainFirewall {
     await this.clearAllBlocks();
 
     if (process.platform === 'darwin') {
-      const aclEntry = `user:${username} allow write,append`;
-      const escapedAcl = aclEntry.replace(/["\\]/g, '\\$&');
-      const escapedPath = hostsPath.replace(/["\\]/g, '\\$&');
-      const appleScript = `do shell script "/bin/chmod -a " & quoted form of "${escapedAcl}" & " " & quoted form of "${escapedPath}" with administrator privileges`;
+      const appleScript = buildMacAclAppleScript(hostsPath, username, false);
 
       return new Promise(resolve => {
         execFile('osascript', ['-e', appleScript], err => {
@@ -137,9 +151,9 @@ export class DomainFirewall {
         });
       });
     } else if (process.platform === 'win32') {
-      const psCmd = `Start-Process icacls -ArgumentList ('"' + '${hostsPath.replace(/'/g, "''")}' + '"', '/remove:g', '"' + '${username.replace(/'/g, "''")}' + '"') -Verb RunAs -WindowStyle Hidden -Wait`;
+      const psCmd = buildWinAclPowerShell(hostsPath, username, false);
       return new Promise(resolve => {
-        execFile('powershell.exe', ['-NoProfile', '-Command', psCmd], err => {
+        execFile('powershell.exe', ['-NoProfile', '-Command', psCmd], { windowsHide: true }, err => {
           this.elevatedReady = this.canWriteHostsDirectly();
           this.lastSignature = '__FORCE__';
           resolve(!err);
@@ -154,18 +168,18 @@ export class DomainFirewall {
     rules: ShieldRule[],
     allowedMap: Record<string, boolean>
   ): Promise<void> {
+    if (this.isApplying) {
+      this.pendingSync = { rules, allowedMap };
+      return;
+    }
+
     const blockedDomainsSet = new Set<string>();
 
     for (const rule of rules) {
-      if (!allowedMap[rule.id]) {
+      if (!isRuleAllowed(allowedMap, rule.id)) {
         for (const rawDomain of rule.domains) {
           const clean = normalizeAndValidateDomain(rawDomain);
           if (!clean) continue;
-
-          // Strict validation to prevent line injection into hosts (S-2)
-          if (!/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/i.test(clean)) {
-            continue;
-          }
 
           blockedDomainsSet.add(clean);
           if (!clean.startsWith('www.') && clean.split('.').length === 2) {
@@ -178,7 +192,7 @@ export class DomainFirewall {
     const sortedDomains = Array.from(blockedDomainsSet).sort();
     const signature = sortedDomains.join(',');
 
-    if (signature === this.lastSignature || this.isApplying) {
+    if (signature === this.lastSignature) {
       return;
     }
 
@@ -211,10 +225,15 @@ export class DomainFirewall {
       this.elevatedReady = true;
       this.lastError = null;
       await this.flushSystemDns();
-    } catch (err: any) {
-      this.lastError = err?.message || 'Ошибка записи сетевых правил';
+    } catch (err: unknown) {
+      this.lastError = err instanceof Error ? err.message : 'Ошибка записи сетевых правил';
     } finally {
       this.isApplying = false;
+      const queued = this.pendingSync;
+      this.pendingSync = null;
+      if (queued) {
+        await this.syncDomains(queued.rules, queued.allowedMap);
+      }
     }
   }
 
@@ -225,6 +244,7 @@ export class DomainFirewall {
       const rawHosts = fs.readFileSync(hostsPath, 'utf-8');
       const cleaned = this.stripIpShieldBlock(rawHosts).trimEnd() + '\n';
       this.writeHostsSafely(hostsPath, cleaned, cleaned);
+      this.lastSignature = '';
       await this.flushSystemDns();
     } catch {
       // ignore on exit
@@ -235,18 +255,7 @@ export class DomainFirewall {
     if (this.customHostsPath) {
       return `${this.customHostsPath}.backup`;
     }
-    const userDataPath =
-      app && typeof app.getPath === 'function'
-        ? app.getPath('userData')
-        : path.join(__dirname, '../../.data');
-    if (!fs.existsSync(userDataPath)) {
-      try {
-        fs.mkdirSync(userDataPath, { recursive: true });
-      } catch {
-        // ignore
-      }
-    }
-    return path.join(userDataPath, 'hosts.backup');
+    return path.join(getUserDataDir(), 'hosts.backup');
   }
 
   /**
@@ -280,18 +289,7 @@ export class DomainFirewall {
 
   private flushSystemDns(): Promise<void> {
     if (this.skipDnsFlush) return Promise.resolve();
-    if (process.platform === 'darwin') {
-      return new Promise(resolve => {
-        execFile('/usr/bin/dscacheutil', ['-flushcache'], { timeout: 1000 }, () => {
-          resolve();
-        });
-      });
-    } else if (process.platform === 'win32') {
-      return new Promise(resolve => {
-        execFile('ipconfig', ['/flushdns'], { timeout: 1500 }, () => resolve());
-      });
-    }
-    return Promise.resolve();
+    return flushUserDnsCache();
   }
 }
 

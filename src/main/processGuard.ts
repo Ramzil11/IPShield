@@ -1,9 +1,10 @@
 import { execFile } from 'child_process';
 import fs from 'fs';
 import path from 'path';
-import { app } from 'electron';
 import { ShieldRule } from '../shared/types';
+import { isRuleAllowed } from '../shared/status';
 import { isDeniedSystemProcess } from '../shared/validation';
+import { getUserDataDir } from './systemUtils';
 
 export interface ProcessInfo {
   pid: number;
@@ -37,18 +38,7 @@ export class ProcessGuard {
       this.recoveryFilePath = options.recoveryFilePath;
     } else {
       // B-3: Use app.getPath('userData') instead of process.cwd() (which is '/' when launched from Finder)
-      const userDataPath =
-        app && typeof app.getPath === 'function'
-          ? app.getPath('userData')
-          : path.join(__dirname, '../../.data');
-      if (!fs.existsSync(userDataPath)) {
-        try {
-          fs.mkdirSync(userDataPath, { recursive: true });
-        } catch {
-          // ignore
-        }
-      }
-      this.recoveryFilePath = path.join(userDataPath, 'frozen-recovery.json');
+      this.recoveryFilePath = path.join(getUserDataDir(), 'frozen-recovery.json');
     }
 
     if (options?.customProcessLister) {
@@ -116,9 +106,9 @@ export class ProcessGuard {
       await this.resumeProcessesBatch(pidsToResume);
     }
 
-    // 2. Scan and enforce blocked rules
+    // 2. Scan and enforce blocked rules (hasOwnProperty prevents __proto__ fail-open)
     const blockedRules = rules.filter(
-      r => !allowedMap[r.id] && (r.processes.length > 0 || r.appPaths.length > 0)
+      r => !isRuleAllowed(allowedMap, r.id) && (r.processes.length > 0 || r.appPaths.length > 0)
     );
 
     if (blockedRules.length > 0) {
@@ -213,7 +203,10 @@ export class ProcessGuard {
     const selfPid = process.pid;
     const directPids = new Set<number>();
 
-    const lowerAppPaths = rule.appPaths.map(p => p.toLowerCase());
+    const lowerAppPaths = rule.appPaths
+      .filter(p => !isDeniedSystemProcess(p))
+      .map(p => p.trim().replace(/[/\\]+$/, '').toLowerCase())
+      .filter(Boolean);
     const lowerProcNames = rule.processes
       .filter(p => !isDeniedSystemProcess(p))
       .map(p => p.toLowerCase());
@@ -234,9 +227,21 @@ export class ProcessGuard {
 
       let matched = false;
 
-      // Check full app bundle paths
+      // Check full app bundle paths with path-boundary matching
       for (const appPath of lowerAppPaths) {
-        if (appPath && (commLower.includes(appPath) || argsLower.includes(appPath))) {
+        if (
+          appPath &&
+          (commLower === appPath ||
+            commLower.startsWith(`${appPath}/`) ||
+            commLower.startsWith(`${appPath}\\`) ||
+            commLower.includes(`/${appPath}/`) ||
+            commLower.endsWith(`/${appPath}`) ||
+            commLower.includes(`\\${appPath}\\`) ||
+            commLower.endsWith(`\\${appPath}`) ||
+            argsLower.includes(`${appPath}/`) ||
+            argsLower.includes(`/${appPath}`) ||
+            argsLower.includes(`\\${appPath}`))
+        ) {
           matched = true;
           break;
         }
@@ -311,7 +316,7 @@ export class ProcessGuard {
             '-Command',
             'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress'
           ],
-          { timeout: 3000 },
+          { timeout: 3000, windowsHide: true },
           (err, stdout) => {
             if (err || !stdout) {
               this.lastError = 'Сбой получения списка процессов через PowerShell';
@@ -428,9 +433,14 @@ foreach ($p in @(${pidArrayLiteral})) {
 }
 `;
     return new Promise(resolve => {
-      execFile('powershell.exe', ['-NoProfile', '-Command', psScript], { timeout: 3500 }, err => {
-        resolve(!err);
-      });
+      execFile(
+        'powershell.exe',
+        ['-NoProfile', '-Command', psScript],
+        { timeout: 3500, windowsHide: true },
+        err => {
+          resolve(!err);
+        }
+      );
     });
   }
 

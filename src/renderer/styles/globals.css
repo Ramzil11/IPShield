@@ -1,0 +1,126 @@
+@import "tailwindcss";
+
+@theme {
+  --color-accent: #0a84ff;
+  --color-emerald-solid: #22b44b;
+  --color-surface-sheet: #171c27;
+  --color-surface-toast: #1c2230;
+}
+
+:root {
+  color-scheme: dark;
+  --bg-glass: rgba(13, 18, 28, 0.86);
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-font-smoothing: antialiased;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background: transparent;
+  color: #f8fafc;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', 'Inter', 'Segoe UI', sans-serif;
+  user-select: none;
+}
+
+input,
+textarea {
+  user-select: text;
+}
+
+.app-drag {
+  -webkit-app-region: drag;
+}
+
+.no-drag {
+  -webkit-app-region: no-drag;
+}
+
+.app-shell {
+  background: var(--bg-glass);
+}
+
+/* Pure GPU-composited Bottom Sheet animations (no main-thread JS layout thrashing) */
+@keyframes sheet-overlay-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes sheet-overlay-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes sheet-slide-in {
+  from {
+    opacity: 0.85;
+    transform: translate3d(0, 100%, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes sheet-slide-out {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0.7;
+    transform: translate3d(0, 100%, 0);
+  }
+}
+
+.sheet-overlay[data-state='open'] {
+  animation: sheet-overlay-in 160ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.sheet-overlay[data-state='closed'] {
+  animation: sheet-overlay-out 130ms ease-in forwards;
+}
+
+.sheet-content {
+  will-change: transform, opacity;
+  backface-visibility: hidden;
+}
+
+.sheet-content[data-state='open'] {
+  animation: sheet-slide-in 190ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.sheet-content[data-state='closed'] {
+  animation: sheet-slide-out 135ms ease-in forwards;
+}
+
+/* Thin macOS-style dark scrollbar */
+.thin-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+.thin-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.thin-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 9999px;
+}
+.thin-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.24);
+}

@@ -37,7 +37,7 @@ jobs:
         env:
           ELECTRON_MIRROR: "https://npmmirror.com/mirrors/electron/"
 
-      - name: Build TypeScript & copy assets
+      - name: Build Main & React Renderer
         run: npm run build
 
       - name: Run automated tests (Vitest)
