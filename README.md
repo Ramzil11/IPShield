@@ -45,7 +45,8 @@ When working with geo-sensitive AI services and CLI agents (**Claude**, **Claude
 - **Browser & API Domain Blocking**: automatic OS-level filtering for service domains (`claude.ai`, `api.anthropic.com`, `chatgpt.com`, `api.openai.com`, etc.).
 - **Streamlined Single-Window UX (React + shadcn/ui)**: one-field search to add installed apps or built-in presets, a dedicated **Web Page / Domain** flow, bottom sheets for managing the **IP List**, inline renaming, and fail-closed defaults so newly added apps are protected immediately until you select allowed IPs.
 - **Menu Bar / System Tray Indicator**: a shield icon reflects live protection status (🟢 Active / 🟡 Partially Open / 🔴 Blocked) and displays your current public IP on click.
-- **Cross-Platform Auto-Launch (macOS, Windows, Linux)**: starts protection automatically on boot or login, with a one-click toggle directly in the tray menu.
+- **Managed App Startup (Startup Guard)**: detects OS-level autostart entries (macOS Login Items / LaunchAgents, Windows Run Registry / Startup folder) that could launch a protected app before your VPN and IPShield are ready, migrates them to IPShield in one click, and launches the app only after an allowed static IP is verified.
+- **Cross-Platform Auto-Launch (macOS, Windows, Linux)**: starts IPShield protection automatically on boot or login, with a one-click toggle directly in the tray menu.
 - **Built-In Auto-Updater**: checks GitHub Releases for new versions and updates in one click right from the app.
 
 ---
@@ -107,7 +108,7 @@ Download the installer **[IPShield-Setup-win-x64.exe](https://github.com/Ramzil1
 
 ## High-Level Architecture
 
-The application is split into an isolated UI layer (**Renderer**) and a system core (**Main Process**) that continuously compares your current external IP against the rule matrix and drives two protection layers:
+The application is split into an isolated UI layer (**Renderer**) and a system core (**Main Process**) that continuously compares your current external IP against the rule matrix and drives process freezing, domain filtering, and IP-verified app startup:
 
 ```mermaid
 flowchart TD
@@ -123,6 +124,7 @@ flowchart TD
         F{"Check: Is current IP allowed for rule?"}
         G["Layer 1: Process Guard"]
         H["Layer 2: Domain Firewall"]
+        I["Layer 3: Startup Guard"]
     end
 
     UI <-->|"IPC Bridge (window.ipshield)"| Core
@@ -132,15 +134,18 @@ flowchart TD
     F -->|"No (Block)"| H
     F -->|"Yes (Allow)"| G
     F -->|"Yes (Allow)"| H
+    F -->|"Yes (Launch if enabled)"| I
 
     G -->|"SIGSTOP / SIGCONT (macOS)\nNtSuspend / NtResume (Windows)"| OS_PROC["Process Trees (App & CLI)"]
     H -->|"Isolated hosts block + DNS flush"| OS_NET["OS Network Stack & Browsers"]
+    I -->|"OS Autostart Audit + Safe Launch"| OS_BOOT["Protected Apps on Boot"]
 ```
 
 1. **IP Monitor (`src/main/ipMonitor.ts`)** — polls a pool of independent IP lookup endpoints with short timeouts to detect external IP changes immediately.
 2. **Store (`src/main/store.ts`)** — local persistent storage (`ipshield-config.json` inside Electron's `userData` directory) mapping rules (`appPaths`, `processes`, `domains`) to allowed IPs.
 3. **Process Guard (`src/main/processGuard.ts`)** — scans the OS process table, matches parent and child process trees by app bundle paths and CLI arguments, and suspends/resumes them as rule status changes.
 4. **Domain Firewall (`src/main/domainFirewall.ts`)** — manages an isolated `# >>> IPSHIELD START >>>` block in the system `hosts` file (using a one-time ACL permission setup so it won't keep prompting for passwords) and flushes the OS DNS cache.
+5. **Startup Guard (`src/main/startupGuard.ts`)** — audits OS autostart entries (macOS Login Items & `LaunchAgents`, Windows `Run` registry & Startup folder) for protected apps, migrates them to IPShield, and automatically launches configured apps only once an allowed IP is active.
 
 ---
 
